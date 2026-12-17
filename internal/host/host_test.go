@@ -688,7 +688,11 @@ func TestWaitRunning(t *testing.T) {
 	// Another VM running does not count.
 	f.fn = func(call) (Result, error) { return Result{Stdout: []byte(`[{"Name":"o","Running":true}]`)}, nil }
 	h = newHost(t, "\ncommand_timeout = \"2s\"\n", f)
-	if err := h.WaitRunning(ctx, "vm"); err == nil || !strings.Contains(err.Error(), "not running") {
+	// The context bounds a wrong answer: without the deadline check the
+	// loop would poll forever instead of failing here.
+	short, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := h.WaitRunning(short, "vm"); err == nil || !strings.Contains(err.Error(), "not running") {
 		t.Fatalf("never running: %v", err)
 	}
 	f.fn = func(call) (Result, error) { return Result{}, errors.New("ssh down") }
@@ -700,7 +704,12 @@ func TestWaitRunning(t *testing.T) {
 	if err := h.WaitRunning(ctx, "vm"); err == nil || err.Error() != "cancelled" {
 		t.Fatalf("sleep error: %v", err)
 	}
-	if err := h.WaitRunning(ctx, "-bad"); err == nil {
-		t.Fatal("invalid name accepted")
+	calls := 0
+	f.fn = func(call) (Result, error) {
+		calls++
+		return Result{Stdout: []byte(`[{"Name":"-bad","Running":true}]`)}, nil
+	}
+	if err := h.WaitRunning(ctx, "-bad"); err == nil || calls != 0 {
+		t.Fatalf("invalid name: error %v after %d commands", err, calls)
 	}
 }

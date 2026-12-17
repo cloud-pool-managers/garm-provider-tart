@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"io/fs"
 	"strings"
 	"testing"
 	"time"
@@ -92,8 +94,9 @@ func TestLoadRefusesNonRegular(t *testing.T) {
 	if _, err := Load(t.TempDir()); err == nil {
 		t.Fatal("directory accepted")
 	}
-	if _, err := Load("/nonexistent/x.toml"); err == nil {
-		t.Fatal("missing file accepted")
+	c, err := Load("/nonexistent/x.toml")
+	if err == nil || c != nil || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing file: config %v, error %v", c, err)
 	}
 }
 
