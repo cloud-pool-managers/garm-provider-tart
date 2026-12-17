@@ -4,6 +4,8 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -44,7 +46,16 @@ func NewFromFile(path, controllerID string) (*Provider, error) {
 // Host exposes the transport (tests).
 func (p *Provider) Host() *host.Host { return p.host }
 
-// vmName derives the VM name: prefix + first 8 chars of the pool ID + "-" +
+// scope is the part of every VM name that is ours: prefix + 8 hex chars of
+// the SHA-256 of the controller ID + "-". Two GARM controllers sharing one
+// Mac (and one vm_prefix) therefore never resolve, list, reap or delete each
+// other's VMs.
+func (p *Provider) scope() string {
+	sum := sha256.Sum256([]byte(p.controllerID))
+	return p.cfg.VMPrefix + hex.EncodeToString(sum[:4]) + "-"
+}
+
+// vmName derives the VM name: scope + first 8 chars of the pool ID + "-" +
 // the GARM-chosen instance name. The pool part lets ListInstances filter by
 // pool without any state file.
 func (p *Provider) vmName(poolID, name string) (string, error) {
@@ -54,14 +65,16 @@ func (p *Provider) vmName(poolID, name string) (string, error) {
 	if err := safe.VMName(name); err != nil {
 		return "", err
 	}
-	vm := p.cfg.VMPrefix + poolID[:8] + "-" + name
+	vm := p.scope() + poolID[:8] + "-" + name
 	if err := safe.VMName(vm); err != nil {
 		return "", fmt.Errorf("derived VM name: %w", err)
 	}
 	return vm, nil
 }
 
-func (p *Provider) owned(name string) bool { return strings.HasPrefix(name, p.cfg.VMPrefix) }
+// owned reports whether the VM belongs to this controller (not merely to
+// this prefix).
+func (p *Provider) owned(name string) bool { return strings.HasPrefix(name, p.scope()) }
 
 // resolve maps GARM's instance argument (ProviderID = VM name, or the bare
 // instance name) to one of our VMs. It returns "" when there is none.
@@ -96,7 +109,10 @@ func (p *Provider) resolve(ctx context.Context, arg string) (host.VM, bool, erro
 // prefixed name would never match, and GARM would drop the row without
 // calling DeleteInstance, leaking the VM.
 func (p *Provider) bareName(vm string) string {
-	rest := strings.TrimPrefix(vm, p.cfg.VMPrefix)
+	if !p.owned(vm) {
+		return vm
+	}
+	rest := strings.TrimPrefix(vm, p.scope())
 	if i := strings.IndexByte(rest, '-'); i == 8 {
 		return rest[i+1:]
 	}
@@ -294,7 +310,7 @@ func (p *Provider) ListInstances(ctx context.Context, poolID string) ([]params.P
 	if err != nil {
 		return nil, err
 	}
-	prefix := p.cfg.VMPrefix + poolID[:8] + "-"
+	prefix := p.scope() + poolID[:8] + "-"
 	out := []params.ProviderInstance{}
 	for _, v := range vms {
 		if strings.HasPrefix(v.Name, prefix) {
@@ -304,7 +320,7 @@ func (p *Provider) ListInstances(ctx context.Context, poolID string) ([]params.P
 	return out, nil
 }
 
-// RemoveAllInstances deletes every VM carrying our prefix (and only those).
+// RemoveAllInstances deletes every VM of this controller (and only those).
 func (p *Provider) RemoveAllInstances(ctx context.Context) error {
 	vms, err := p.host.List(ctx)
 	if err != nil {
@@ -347,7 +363,20 @@ func (p *Provider) Start(ctx context.Context, instance string) error {
 	if !found {
 		return gerrors.NewNotFoundError("instance %s not found", instance)
 	}
-	return p.host.StartDetached(ctx, v.Name)
+	// Same serialisation as create: until the VM is SEEN running, a parallel
+	// create's reaper would take it for stale and delete it.
+	l, err := lock.Acquire(ctx, p.cfg.LockFile, p.cfg.LockTimeout.Duration, p.cfg.PollInterval.Duration)
+	if err != nil {
+		return fmt.Errorf("waiting for the provider lock: %w", err)
+	}
+	defer l.Release()
+	if err := p.host.StartDetached(ctx, v.Name); err != nil {
+		return err
+	}
+	if err := p.host.WaitRunning(ctx, v.Name); err != nil {
+		return p.withLog(ctx, v.Name, fmt.Errorf("instance %s: %w", v.Name, err))
+	}
+	return nil
 }
 
 // GetVersion returns the provider version.

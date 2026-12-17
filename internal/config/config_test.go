@@ -38,8 +38,8 @@ func TestLogDirAndBudget(t *testing.T) {
 		t.Fatalf("log_dir default %q", c.LogDir)
 	}
 	// lock 3m + clone 10m + ip 5m + agent 5m + bootstrap 10m + (10 short
-	// + 2 reaps x 4 + 3 cleanup + 1 running wait) x 60s.
-	if got := c.Budget(); got != 55*time.Minute {
+	// + 2 reaps x 8 + 13 fixed commands) x 60s = 33 + 29 min.
+	if got := c.Budget(); got != 62*time.Minute {
 		t.Fatalf("budget %s", got)
 	}
 	c, err = Parse([]byte(minimal+"\nlog_dir = \"/var/log/garm-tart\""), "/etc/garm")
@@ -138,12 +138,13 @@ func TestBudgetCoversReapingAndCleanup(t *testing.T) {
 		c.AgentTimeout.Duration + c.BootstrapTimeout.Duration
 	cmd := c.CommandTimeout.Duration
 	const (
-		short     = 10 // list, set, mkdir, remove, submit, ip, ...
-		perReap   = 4  // stop, remove job, delete, rm log
-		cleanup   = 3  // the failure cleanup runs under 3 command timeouts
-		runningWt = 1  // the wait for the VM to be seen running
+		// list, set, mkdir, leftover job remove, submit, WaitRunning
+		// (deadline + one overshooting list), ip and agent overshoot, the log
+		// tail, and the failure cleanup (3 command timeouts).
+		fixed   = 1 + 1 + 1 + 1 + 1 + 2 + 1 + 1 + 1 + 3
+		perReap = 8 // stop, 2 x (remove + verifying list), stop, delete, rm log
 	)
-	want := waits + time.Duration(short+c.MaxVMs*perReap+cleanup+runningWt)*cmd
+	want := waits + time.Duration(fixed+c.MaxVMs*perReap)*cmd
 	if got := c.Budget(); got != want {
 		t.Fatalf("budget %s, want %s", got, want)
 	}

@@ -159,6 +159,20 @@ func (c *Config) defaults(dir string) {
 	setD(&c.PollInterval, 2*time.Second)
 }
 
+// Command counts of the Budget, in units of command_timeout.
+const (
+	// BudgetCommandsPerReap is one reaped stale VM: stop, job removal (remove
+	// and its verifying list, twice when the job survives the first remove),
+	// a second stop, delete, log removal.
+	BudgetCommandsPerReap = 8
+	// BudgetFixedCommands: list 1, set 1, mkdir 1, leftover-job removal 1,
+	// submit 1, WaitRunning 2 (its deadline is command_timeout and the last
+	// list may start just before it), WaitIP 1, WaitAgent 1 (each poll loop
+	// overshoots its deadline by one command), the log tail of the failing
+	// wait 1, and the failure cleanup 3.
+	BudgetFixedCommands = 13
+)
+
 // Budget is the worst-case wall time of one CreateInstance: every bounded
 // wait plus the short remote commands around them (list, set, mkdir, remove,
 // submit, ip), the reaping of stale VMs under the lock (up to max_vms of them,
@@ -167,13 +181,7 @@ func (c *Config) defaults(dir string) {
 // a context of three command timeouts). GARM's exec_timeout_seconds for this
 // provider must exceed it, or GARM SIGKILLs a create half-way.
 func (c *Config) Budget() time.Duration {
-	const (
-		shortCommands   = 10
-		commandsPerReap = 4
-		cleanupCommands = 3
-		runningWait     = 1
-	)
-	commands := shortCommands + c.MaxVMs*commandsPerReap + cleanupCommands + runningWait
+	commands := BudgetFixedCommands + c.MaxVMs*BudgetCommandsPerReap
 	return c.LockTimeout.Duration + c.CloneTimeout.Duration + c.IPTimeout.Duration +
 		c.AgentTimeout.Duration + c.BootstrapTimeout.Duration +
 		time.Duration(commands)*c.CommandTimeout.Duration
