@@ -160,8 +160,14 @@ func TestStartUnknownIsNotFound(t *testing.T) {
 func TestRunFailureCleansUp(t *testing.T) {
 	p, m := newProv(t, "")
 	m.failVerbs = map[string]bool{"launchctl-submit": true}
-	if _, err := p.CreateInstance(context.Background(), bootstrap("r1")); err == nil {
+	_, err := p.CreateInstance(context.Background(), bootstrap("r1"))
+	if err == nil {
 		t.Fatal("create succeeded although run failed")
+	}
+	// The submit error is returned as is: the create must not go on to wait
+	// for a VM that was never started.
+	if strings.Contains(err.Error(), "not running") {
+		t.Fatalf("waited for a VM whose start failed: %v", err)
 	}
 	if len(m.vms) != 0 {
 		t.Fatalf("leaked vms: %v", m.vms)
