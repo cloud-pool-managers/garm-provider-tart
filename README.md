@@ -67,7 +67,7 @@ Sizing: a 10-core / 64 GiB Mac fits two VMs at the default 4 vCPU / 16 GiB each
 ## Install on the GARM host (garm-ci)
 
 ```sh
-go install github.com/go-fleettools/garm-provider-tart@latest   # or a release build
+go install github.com/cloud-pool-managers/garm-provider-tart@latest   # or a release build
 install -m 0755 "$(go env GOPATH)/bin/garm-provider-tart" /opt/garm/providers.d/garm-provider-tart
 
 install -d -m 0750 -o garm /etc/garm/tart

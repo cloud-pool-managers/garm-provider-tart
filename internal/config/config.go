@@ -11,7 +11,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"github.com/go-fleettools/garm-provider-tart/internal/safe"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/safe"
 )
 
 // MaxLicensedVMs is the number of concurrent macOS VMs Apple's licence

@@ -1,4 +1,4 @@
-module github.com/go-fleettools/garm-provider-tart
+module github.com/cloud-pool-managers/garm-provider-tart
 
 go 1.27.5
 

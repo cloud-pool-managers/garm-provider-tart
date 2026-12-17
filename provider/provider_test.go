@@ -14,8 +14,8 @@ import (
 	gerrors "github.com/cloudbase/garm-provider-common/errors"
 	"github.com/cloudbase/garm-provider-common/params"
 
-	"github.com/go-fleettools/garm-provider-tart/internal/config"
-	"github.com/go-fleettools/garm-provider-tart/internal/host"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/config"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/host"
 )
 
 const (

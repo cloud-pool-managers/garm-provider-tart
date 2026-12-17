@@ -10,7 +10,7 @@ import (
 	"github.com/cloudbase/garm-provider-common/cloudconfig"
 	"github.com/cloudbase/garm-provider-common/params"
 
-	"github.com/go-fleettools/garm-provider-tart/internal/safe"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/safe"
 )
 
 // darwinTemplate is the macOS counterpart of cloudconfig.CloudConfigTemplate

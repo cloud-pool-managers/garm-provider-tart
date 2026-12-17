@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-fleettools/garm-provider-tart/internal/config"
-	"github.com/go-fleettools/garm-provider-tart/internal/safe"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/config"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/safe"
 )
 
 // ErrNoIP means the VM did not report an IP address before the deadline.

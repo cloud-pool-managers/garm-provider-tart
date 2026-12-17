@@ -7,7 +7,7 @@ import (
 
 	"github.com/cloudbase/garm-provider-common/params"
 
-	"github.com/go-fleettools/garm-provider-tart/internal/config"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/config"
 )
 
 const fuzzCfg = `host = "h"

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/go-fleettools/garm-provider-tart/internal/config"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/config"
 )
 
 // maxSpecBytes bounds the pool extra specs before they are parsed.

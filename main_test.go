@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-fleettools/garm-provider-tart/internal/config"
-	"github.com/go-fleettools/garm-provider-tart/internal/host"
-	"github.com/go-fleettools/garm-provider-tart/provider"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/config"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/host"
+	"github.com/cloud-pool-managers/garm-provider-tart/provider"
 )
 
 func setEnv(t *testing.T, cmd, cfg string) {

@@ -13,7 +13,7 @@ import (
 	"github.com/cloudbase/garm-provider-common/execution"
 	commonExecution "github.com/cloudbase/garm-provider-common/execution/common"
 
-	"github.com/go-fleettools/garm-provider-tart/provider"
+	"github.com/cloud-pool-managers/garm-provider-tart/provider"
 )
 
 var osExit = os.Exit
