@@ -48,21 +48,31 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// sshArgs builds the ssh argv. The host key is pinned: StrictHostKeyChecking
-// is "yes" (never accept-new), the user's ssh config and the system known
-// hosts are ignored, and only the dedicated key is offered.
-func (h *Host) sshArgs(remote string) []string {
+// pct doubles the % of a value ssh reads as an option: ssh_config(5) expands
+// %-tokens in UserKnownHostsFile and IdentityFile.
+func pct(s string) string { return strings.ReplaceAll(s, "%", "%%") }
+
+// pinned is the option list shared by the target hop and every jump hop. The
+// host key is pinned: StrictHostKeyChecking is "yes" (never accept-new), the
+// user's ssh config and the system known hosts are ignored, and only the
+// dedicated key is offered. pctLevels is how many times a literal % in a path
+// is doubled (1 for an argv, 2 inside a ProxyCommand, which ssh expands too).
+func (h *Host) pinned(pctLevels int) []string {
 	c := h.cfg
-	a := []string{
+	known, key := c.KnownHostsFile, c.KeyFile
+	for i := 0; i < pctLevels; i++ {
+		known, key = pct(known), pct(key)
+	}
+	return []string{
 		"-F", "/dev/null",
 		"-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=yes",
-		"-o", "UserKnownHostsFile=" + c.KnownHostsFile,
+		"-o", "UserKnownHostsFile=" + known,
 		"-o", "GlobalKnownHostsFile=/dev/null",
 		"-o", "VerifyHostKeyDNS=no",
 		"-o", "CheckHostIP=no",
 		"-o", "IdentitiesOnly=yes",
-		"-o", "IdentityFile=" + c.KeyFile,
+		"-o", "IdentityFile=" + key,
 		"-o", "IdentityAgent=none",
 		"-o", "PasswordAuthentication=no",
 		"-o", "KbdInteractiveAuthentication=no",
@@ -75,10 +85,44 @@ func (h *Host) sshArgs(remote string) []string {
 		"-o", "ConnectTimeout=" + strconv.Itoa(connectSeconds(c.CommandTimeout.Duration)),
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=4",
-		"-p", strconv.Itoa(c.Port),
 	}
+}
+
+// shq quotes one word for the local shell that runs a ProxyCommand.
+func shq(w string) string {
+	if w != "" && strings.Trim(w, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:=@%+,-") == "" {
+		return w
+	}
+	return "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+}
+
+// jumpCommand is the ProxyCommand that reaches the target through hops, every
+// hop carrying the same pinning as the target. `ssh -J` applies the
+// command-line -o options to the destination only (ssh_config(5), ProxyJump),
+// so the hop would otherwise fall back to the defaults, with no pinned host
+// key. A hop is reached through the previous ones, by a nested ProxyCommand
+// whose % are doubled once more (ssh expands the outer string first).
+func (h *Host) jumpCommand(hops []string) string {
+	words := []string{h.cfg.SSHPath}
+	words = append(words, h.pinned(2)...)
+	if n := len(hops); n > 1 {
+		inner := h.jumpCommand(hops[:n-1])
+		words = append(words, "-o", "ProxyCommand="+pct(inner))
+	}
+	words = append(words, "-W", "%h:%p", "ssh://"+hops[len(hops)-1])
+	for i, w := range words {
+		words[i] = shq(w)
+	}
+	return strings.Join(words, " ")
+}
+
+// sshArgs builds the ssh argv (see pinned).
+func (h *Host) sshArgs(remote string) []string {
+	c := h.cfg
+	a := h.pinned(1)
+	a = append(a, "-p", strconv.Itoa(c.Port))
 	if c.ProxyJump != "" {
-		a = append(a, "-J", c.ProxyJump)
+		a = append(a, "-o", "ProxyCommand="+h.jumpCommand(strings.Split(c.ProxyJump, ",")))
 	}
 	return append(a, "--", c.User+"@"+c.Host, remote)
 }
@@ -218,7 +262,7 @@ func (h *Host) StartDetached(ctx context.Context, name string) error {
 	}
 	// A leftover job with the same label (a failed earlier start) would make
 	// submit fail; removing an absent label is not an error worth reporting.
-	_, _ = h.remoteBin(ctx, to, nil, "", binLaunchctl, "remove", Label(name))
+	h.removeJob(ctx, name)
 	log := h.LogFile(name)
 	_, err := h.remoteBin(ctx, to, nil, "", binLaunchctl, "submit",
 		"-l", Label(name), "-o", log, "-e", log, "--", h.cfg.TartPath, "run", "--no-graphics", name)
@@ -326,25 +370,61 @@ func (h *Host) RunScript(ctx context.Context, name string, script []byte) error 
 	return err
 }
 
-// Stop shuts a VM down.
+// WaitRunning polls `tart list` until the VM is reported running or
+// CommandTimeout passes: `launchctl submit` returns before `tart run` holds
+// the VM, and until then the VM looks stopped (and stale) to anyone listing.
+func (h *Host) WaitRunning(ctx context.Context, name string) error {
+	if err := safe.VMName(name); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(h.cfg.CommandTimeout.Duration)
+	for {
+		vms, err := h.List(ctx)
+		if err != nil {
+			return err
+		}
+		for _, v := range vms {
+			if v.Name == name && v.Running {
+				return nil
+			}
+		}
+		if !time.Now().Add(h.cfg.PollInterval.Duration).Before(deadline) {
+			return fmt.Errorf("VM %s is not running %s after launchctl submit", name, h.cfg.CommandTimeout.Duration)
+		}
+		if err := h.sleep(ctx, h.cfg.PollInterval.Duration); err != nil {
+			return err
+		}
+	}
+}
+
+// removeJob removes the VM's launchd job. `launchctl submit` keeps a job
+// alive "in the event of failure" (launchctl(1)), so the job must go BEFORE the
+// VM is stopped, or launchd relaunches `tart run` in between. Removing an
+// absent label is not an error worth reporting.
+func (h *Host) removeJob(ctx context.Context, name string) {
+	_, _ = h.remoteBin(ctx, h.cfg.CommandTimeout.Duration, nil, "", binLaunchctl, "remove", Label(name))
+}
+
+// Stop removes the launchd job, then shuts the VM down.
 func (h *Host) Stop(ctx context.Context, name string) error {
 	if err := safe.VMName(name); err != nil {
 		return err
 	}
+	h.removeJob(ctx, name)
 	_, err := h.remote(ctx, h.cfg.CommandTimeout.Duration, nil, "", "stop", name)
 	return err
 }
 
-// Delete stops (best effort), removes the launchd job and the run log, and
-// deletes the VM. A failed stop is not fatal (the VM may already be stopped);
-// if the VM is really stuck, `tart delete` reports it.
+// Delete removes the launchd job, stops (best effort), deletes the VM and
+// removes the run log. A failed stop is not fatal (the VM may already be
+// stopped); if the VM is really stuck, `tart delete` reports it.
 func (h *Host) Delete(ctx context.Context, name string) error {
 	if err := safe.VMName(name); err != nil {
 		return err
 	}
 	to := h.cfg.CommandTimeout.Duration
+	h.removeJob(ctx, name)
 	_, _ = h.remote(ctx, to, nil, "", "stop", name)
-	_, _ = h.remoteBin(ctx, to, nil, "", binLaunchctl, "remove", Label(name))
 	_, err := h.remote(ctx, to, nil, "", "delete", name)
 	if err != nil {
 		return err

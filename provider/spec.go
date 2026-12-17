@@ -91,16 +91,18 @@ const configSchema = `{
     "max_vms": {"type": "integer", "minimum": 1, "maximum": 2, "default": 2},
     "lock_file": {"type": "string"},
     "guest_user": {"type": "string", "default": "admin"},
-    "max_cpu": {"type": "integer"}, "max_memory_mb": {"type": "integer"}, "max_disk_gb": {"type": "integer"},
+    "max_cpu": {"type": "integer", "default": 8},
+    "max_memory_mb": {"type": "integer", "default": 16384},
+    "max_disk_gb": {"type": "integer", "default": 200},
     "default_cpu": {"type": "integer", "default": 4},
     "default_memory_mb": {"type": "integer", "default": 16384},
     "default_disk_gb": {"type": "integer", "default": 0},
     "command_timeout": {"type": "string", "default": "60s"},
-    "clone_timeout": {"type": "string", "default": "30m"},
+    "clone_timeout": {"type": "string", "default": "10m"},
     "ip_timeout": {"type": "string", "default": "5m"},
     "agent_timeout": {"type": "string", "default": "5m"},
-    "bootstrap_timeout": {"type": "string", "default": "15m"},
-    "lock_timeout": {"type": "string", "default": "10m"},
+    "bootstrap_timeout": {"type": "string", "default": "10m"},
+    "lock_timeout": {"type": "string", "default": "3m"},
     "poll_interval": {"type": "string", "default": "2s"}
   }
 }`

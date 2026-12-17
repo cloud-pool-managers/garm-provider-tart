@@ -54,8 +54,9 @@ pulls the image makes other creates wait up to `lock_timeout`, so pre-pull with
 
 **`exec_timeout_seconds`.** GARM kills the provider with SIGKILL at its
 `exec_timeout_seconds`; that must exceed the provider's worst case, the
-`Budget()` (lock + clone + ip + agent + bootstrap + 10 command timeouts, 43 min
-with the defaults). Set it above that, e.g. `exec_timeout_seconds = 3600` in the
+`Budget()` (lock + clone + ip + agent + bootstrap + 10 command timeouts + 4 per
+VM reaped under the lock + 3 for the cleanup of a failed create + 1 for the wait
+until the VM is seen running, 55 min with the defaults). Set it above that, e.g. `exec_timeout_seconds = 3600` in the
 GARM provider block.
 
 **Guest user.** The bootstrap script refuses to run if the guest agent runs as
@@ -177,7 +178,7 @@ In `/etc/garm/config.toml`:
     provider_executable = "/opt/garm/providers.d/garm-provider-tart"
     config_file = "/etc/garm/tart/provider.toml"
     interface_version = "v0.1.1"
-    exec_timeout_seconds = 3600   # above the provider's Budget() of 43 min
+    exec_timeout_seconds = 3600   # above the provider's Budget() of 55 min
 ```
 
 Restart GARM. `GetConfigJSONSchema` / `GetExtraSpecsJSONSchema` document the

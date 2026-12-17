@@ -156,7 +156,7 @@ func TestSSHArgsPinned(t *testing.T) {
 	}
 	c := f.calls[0]
 	joined := " " + strings.Join(c.args, " ") + " "
-	for _, want := range []string{" StrictHostKeyChecking=yes ", " UserKnownHostsFile=/k/kh ", " -p 2222 ", " -J j@bastion ",
+	for _, want := range []string{" StrictHostKeyChecking=yes ", " UserKnownHostsFile=/k/kh ", " -p 2222 ", " ProxyCommand=ssh -F /dev/null ", " ssh://j@bastion ",
 		" -- tartrunner@127.0.0.1 ", " IdentityFile=/k/id "} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing %q in %v", want, c.args)
@@ -448,7 +448,7 @@ func TestRunScriptStdinOnly(t *testing.T) {
 func TestStopDeleteWords(t *testing.T) {
 	f := &fake{}
 	h := newHost(t, "", f)
-	if err := h.Stop(context.Background(), "vm"); err != nil || f.calls[0].remote() != "/opt/homebrew/bin/tart stop vm" {
+	if err := h.Stop(context.Background(), "vm"); err != nil || f.calls[1].remote() != "/opt/homebrew/bin/tart stop vm" {
 		t.Fatalf("%v %v", err, f.calls)
 	}
 	f.calls = nil
@@ -462,8 +462,8 @@ func TestStopDeleteWords(t *testing.T) {
 		t.Fatalf("a failed stop must not fail delete: %v", err)
 	}
 	wantDel := []string{
-		"/opt/homebrew/bin/tart stop vm",
 		"/bin/launchctl remove garm.tart.vm",
+		"/opt/homebrew/bin/tart stop vm",
 		"/opt/homebrew/bin/tart delete vm",
 		"/bin/rm -f /Users/tartrunner/.garm-provider-tart/logs/vm.log",
 	}
@@ -579,4 +579,128 @@ func writeScript(t *testing.T, body string) string {
 		t.Skip("no sh")
 	}
 	return p
+}
+
+// ssh -J does not carry the command-line -o options to the jump hop
+// (ssh_config(5), ProxyJump): the hop would fall back to the defaults, with no
+// pinned host key. The jump is an explicit ProxyCommand carrying the pinning.
+func TestJumpHopIsPinnedToo(t *testing.T) {
+	f := &fake{fn: func(call) (Result, error) { return Result{Stdout: []byte("[]")}, nil }}
+	h := newHost(t, "\nproxy_jump = \"j@bastion:2200\"\n", f)
+	if _, err := h.List(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	args := f.calls[0].args
+	var pc string
+	for i, a := range args {
+		if a == "-J" {
+			t.Fatalf("-J leaves the hop unpinned: %v", args)
+		}
+		if strings.HasPrefix(a, "ProxyCommand=") && i > 0 && args[i-1] == "-o" {
+			pc = a
+		}
+	}
+	for _, want := range []string{
+		"ProxyCommand=ssh ", "-F /dev/null", "StrictHostKeyChecking=yes", "UserKnownHostsFile=/k/kh",
+		"GlobalKnownHostsFile=/dev/null", "IdentityFile=/k/id", "IdentitiesOnly=yes", "-W %h:%p", "ssh://j@bastion:2200",
+	} {
+		if !strings.Contains(pc, want) {
+			t.Errorf("ProxyCommand lacks %q: %s", want, pc)
+		}
+	}
+}
+
+func TestJumpChainAndQuoting(t *testing.T) {
+	f := &fake{fn: func(call) (Result, error) { return Result{Stdout: []byte("[]")}, nil }}
+	cfg, err := config.Parse([]byte(strings.Replace(cfgTOML, "/k/kh", "/k/it's 50%/kh", 1)+
+		"\nproxy_jump = \"a@h1,b@h2\"\nssh_path = \"/opt/my ssh/ssh\"\n"), "/k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, f)
+	if _, err := h.List(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var pc string
+	for _, a := range f.calls[0].args {
+		if strings.HasPrefix(a, "ProxyCommand=") {
+			pc = a
+		}
+	}
+	// The last hop is reached through the first one, both pinned.
+	if strings.Count(pc, "StrictHostKeyChecking=yes") != 2 || !strings.Contains(pc, "ssh://a@h1") ||
+		!strings.Contains(pc, "ssh://b@h2") {
+		t.Fatalf("chain: %s", pc)
+	}
+	if !strings.HasPrefix(pc, "ProxyCommand='/opt/my ssh/ssh' ") {
+		t.Fatalf("ssh path not quoted: %s", pc)
+	}
+	// ssh expands %-tokens in a ProxyCommand and then again in the option
+	// value the inner ssh reads: a literal % needs two doublings there, one in
+	// the hop-less argv.
+	if !strings.Contains(pc, `UserKnownHostsFile=/k/it'\''s 50%%%%/kh`) {
+		t.Fatalf("path with quote and percent not escaped: %s", pc)
+	}
+	if !strings.Contains(strings.Join(f.calls[0].args, " "), "UserKnownHostsFile=/k/it's 50%%/kh") {
+		t.Fatalf("argv path: %v", f.calls[0].args)
+	}
+}
+
+// launchd restarts a `launchctl submit` job "in the event of failure"
+// (launchctl(1)); stopping the VM first lets it relaunch `tart run` before the
+// job is gone. The job is removed first, in Stop and in Delete.
+func TestJobIsRemovedBeforeTheVMIsStopped(t *testing.T) {
+	for _, op := range []string{"stop", "delete"} {
+		f := &fake{}
+		h := newHost(t, "", f)
+		var err error
+		if op == "stop" {
+			err = h.Stop(context.Background(), "vm")
+		} else {
+			err = h.Delete(context.Background(), "vm")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.calls[0].remote(); got != "/bin/launchctl remove garm.tart.vm" {
+			t.Fatalf("%s: first command %q, want the job removal", op, got)
+		}
+		if got := f.calls[1].remote(); got != "/opt/homebrew/bin/tart stop vm" {
+			t.Fatalf("%s: second command %q", op, got)
+		}
+	}
+}
+
+func TestWaitRunning(t *testing.T) {
+	ctx := context.Background()
+	lists := 0
+	f := &fake{fn: func(call) (Result, error) {
+		lists++
+		if lists < 3 {
+			return Result{Stdout: []byte(`[{"Name":"vm","Running":false},{"Name":"o","Running":true}]`)}, nil
+		}
+		return Result{Stdout: []byte(`[{"Name":"vm","State":"running"}]`)}, nil
+	}}
+	h := newHost(t, "", f)
+	if err := h.WaitRunning(ctx, "vm"); err != nil || lists != 3 {
+		t.Fatalf("wait: %v after %d lists", err, lists)
+	}
+	// Another VM running does not count.
+	f.fn = func(call) (Result, error) { return Result{Stdout: []byte(`[{"Name":"o","Running":true}]`)}, nil }
+	h = newHost(t, "\ncommand_timeout = \"2s\"\n", f)
+	if err := h.WaitRunning(ctx, "vm"); err == nil || !strings.Contains(err.Error(), "not running") {
+		t.Fatalf("never running: %v", err)
+	}
+	f.fn = func(call) (Result, error) { return Result{}, errors.New("ssh down") }
+	if err := h.WaitRunning(ctx, "vm"); err == nil || !strings.Contains(err.Error(), "ssh down") {
+		t.Fatalf("list error: %v", err)
+	}
+	f.fn = func(call) (Result, error) { return Result{Stdout: []byte("[]")}, nil }
+	h.SetSleep(func(context.Context, time.Duration) error { return errors.New("cancelled") })
+	if err := h.WaitRunning(ctx, "vm"); err == nil || err.Error() != "cancelled" {
+		t.Fatalf("sleep error: %v", err)
+	}
+	if err := h.WaitRunning(ctx, "-bad"); err == nil {
+		t.Fatal("invalid name accepted")
+	}
 }

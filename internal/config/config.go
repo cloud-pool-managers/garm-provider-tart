@@ -161,13 +161,22 @@ func (c *Config) defaults(dir string) {
 
 // Budget is the worst-case wall time of one CreateInstance: every bounded
 // wait plus the short remote commands around them (list, set, mkdir, remove,
-// submit, ip and the failure cleanup). GARM's exec_timeout_seconds for this
+// submit, ip), the reaping of stale VMs under the lock (up to max_vms of them,
+// four commands each: job removal, stop, delete, log removal), the wait for
+// the VM to be seen running, and the cleanup of a failed create (a Delete under
+// a context of three command timeouts). GARM's exec_timeout_seconds for this
 // provider must exceed it, or GARM SIGKILLs a create half-way.
 func (c *Config) Budget() time.Duration {
-	const shortCommands = 10
+	const (
+		shortCommands   = 10
+		commandsPerReap = 4
+		cleanupCommands = 3
+		runningWait     = 1
+	)
+	commands := shortCommands + c.MaxVMs*commandsPerReap + cleanupCommands + runningWait
 	return c.LockTimeout.Duration + c.CloneTimeout.Duration + c.IPTimeout.Duration +
 		c.AgentTimeout.Duration + c.BootstrapTimeout.Duration +
-		shortCommands*c.CommandTimeout.Duration
+		time.Duration(commands)*c.CommandTimeout.Duration
 }
 
 // Validate checks every field against its allow-list.

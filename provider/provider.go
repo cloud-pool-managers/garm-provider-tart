@@ -255,6 +255,12 @@ func (p *Provider) cloneUnderCap(ctx context.Context, image, vm string, spec Spe
 	if err := p.host.StartDetached(ctx, vm); err != nil {
 		return true, err
 	}
+	// `launchctl submit` returns before `tart run` holds the VM. The lock is
+	// kept until the VM is SEEN running: released earlier, a parallel create
+	// would find it "not running", take it for stale, and delete it.
+	if err := p.host.WaitRunning(ctx, vm); err != nil {
+		return true, p.withLog(ctx, vm, fmt.Errorf("instance %s: %w", vm, err))
+	}
 	return true, nil
 }
 

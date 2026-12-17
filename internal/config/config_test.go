@@ -35,8 +35,9 @@ func TestLogDirAndBudget(t *testing.T) {
 	if c.LogDir != "/Users/tartrunner/.garm-provider-tart/logs" {
 		t.Fatalf("log_dir default %q", c.LogDir)
 	}
-	// lock 3m + clone 10m + ip 5m + agent 5m + bootstrap 10m + 10 x 60s.
-	if got := c.Budget(); got != 43*time.Minute {
+	// lock 3m + clone 10m + ip 5m + agent 5m + bootstrap 10m + (10 short
+	// + 2 reaps x 4 + 3 cleanup + 1 running wait) x 60s.
+	if got := c.Budget(); got != 55*time.Minute {
 		t.Fatalf("budget %s", got)
 	}
 	c, err = Parse([]byte(minimal+"\nlog_dir = \"/var/log/garm-tart\""), "/etc/garm")
@@ -119,4 +120,35 @@ func FuzzParse(f *testing.F) {
 			t.Fatalf("shell metacharacter accepted: %+v", c)
 		}
 	})
+}
+
+// A create may first reap every stale VM of ours (stop, job removal, delete and
+// log removal: four commands each, up to max_vms of them), and a failed create
+// deletes its VM under a context of three command timeouts; GARM's
+// exec_timeout_seconds must cover all of it.
+func TestBudgetCoversReapingAndCleanup(t *testing.T) {
+	c, err := Parse([]byte(minimal), "/etc/garm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits := c.LockTimeout.Duration + c.CloneTimeout.Duration + c.IPTimeout.Duration +
+		c.AgentTimeout.Duration + c.BootstrapTimeout.Duration
+	cmd := c.CommandTimeout.Duration
+	const (
+		short     = 10 // list, set, mkdir, remove, submit, ip, ...
+		perReap   = 4  // stop, remove job, delete, rm log
+		cleanup   = 3  // the failure cleanup runs under 3 command timeouts
+		runningWt = 1  // the wait for the VM to be seen running
+	)
+	want := waits + time.Duration(short+c.MaxVMs*perReap+cleanup+runningWt)*cmd
+	if got := c.Budget(); got != want {
+		t.Fatalf("budget %s, want %s", got, want)
+	}
+	one, err := Parse([]byte(minimal+"\nmax_vms = 1"), "/etc/garm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Budget()-one.Budget() != perReap*cmd {
+		t.Fatalf("one more VM to reap must add %d commands: %s vs %s", perReap, c.Budget(), one.Budget())
+	}
 }
