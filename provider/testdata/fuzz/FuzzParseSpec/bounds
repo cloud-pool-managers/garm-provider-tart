@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"cpu\":99999999999999999999,\"memory_mb\":-5}")

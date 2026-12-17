@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"cpu\":4,\"runner_install_template\":\"IyEvYmluL3NoCmlk\",\"pre_install_scripts\":{\"x\":\"aWQ=\"}}")

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("host = \"127.0.0.1\"\nport = 2222\nuser = \"tartrunner\"\nkey_file = \"/k\"\nknown_hosts_file = \"/kh\"\nbase_image = \"ghcr.io/cirruslabs/macos-sequoia-base:latest\"\nproxy_jump = \"j@10.0.0.1\"\nclone_timeout = \"45m\"\n")

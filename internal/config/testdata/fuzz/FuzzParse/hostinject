@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("host = \"-oProxyCommand=id\"\nuser = \"u;id\"\nkey_file = \"/k\"\nknown_hosts_file = \"/kh\"\nbase_image = \"img\"\nip_timeout = \"-1s\"\n")
