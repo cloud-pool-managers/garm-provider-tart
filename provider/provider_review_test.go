@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -234,5 +235,68 @@ func TestRemoveAllRemovesJobsAndOnlyOurVMs(t *testing.T) {
 	}
 	if len(m.jobs) != 0 || len(m.vms) != 1 {
 		t.Fatalf("jobs=%v vms=%v", m.jobs, m.vms)
+	}
+}
+
+// firstIPHook runs a function just before the first `tart ip`, that is, once
+// the creating process has released the provider lock.
+type firstIPHook struct {
+	host.Runner
+	once sync.Once
+	fn   func()
+}
+
+func (h *firstIPHook) Run(ctx context.Context, name string, args []string, stdin []byte) (host.Result, error) {
+	if strings.Contains(args[len(args)-1], " ip ") {
+		h.once.Do(h.fn)
+	}
+	return h.Runner.Run(ctx, name, args, stdin)
+}
+
+// `launchctl submit` returns before `tart run` holds the VM, so for a moment a
+// VM that is being created is "not running". A parallel create reaping stale
+// VMs must not delete it.
+func TestReaperDoesNotDeleteAVMThatIsStillBooting(t *testing.T) {
+	p, m := newProv(t, "")
+	m.bootLists = 1 // the first VM is seen "not running" once after submit
+	var nestedErr error
+	other := New(p.cfg, "ctrl", m)
+	other.Host().SetSleep(func(context.Context, time.Duration) error { return nil })
+	hook := &firstIPHook{Runner: m}
+	hook.fn = func() { _, nestedErr = other.CreateInstance(context.Background(), bootstrap("b1")) }
+	first := New(p.cfg, "ctrl", hook)
+	first.Host().SetSleep(func(context.Context, time.Duration) error { return nil })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	inst, err := first.CreateInstance(ctx, bootstrap("a1"))
+	if err != nil {
+		t.Fatalf("the first create was sabotaged by the second: %v", err)
+	}
+	if nestedErr != nil {
+		t.Fatalf("second create: %v", nestedErr)
+	}
+	if _, ok := m.vms[inst.ProviderID]; !ok {
+		t.Fatal("the VM that was booting was reaped")
+	}
+}
+
+// A VM that never shows as running after submit fails the create, with the
+// tail of its run log, and is deleted.
+func TestVMNeverRunningFailsCreateWithTheLog(t *testing.T) {
+	p, m := newProv(t, "")
+	m.noBoot = true
+	m.runLog = "Error: no GUI session"
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	// A sleeper that honours the context turns a deleted deadline check
+	// into a failed assertion instead of an endless poll.
+	p.Host().SetSleep(func(ctx context.Context, _ time.Duration) error { return ctx.Err() })
+	_, err := p.CreateInstance(ctx, bootstrap("nb"))
+	if err == nil || !strings.Contains(err.Error(), "no GUI session") || !strings.Contains(err.Error(), "not running") {
+		t.Fatalf("error: %v", err)
+	}
+	if len(m.vms) != 0 {
+		t.Fatalf("leaked: %v", m.vms)
 	}
 }

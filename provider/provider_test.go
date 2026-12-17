@@ -47,6 +47,10 @@ type fakeMac struct {
 	cloneLate bool            // clone registers the VM but reports failure
 	noBoot    bool            // launchctl submit succeeds but the VM never runs
 	runLog    string          // what `tail` of the run log returns
+	// bootLists: the next submitted VM is listed "not running" this many
+	// times before it runs (submit returns before `tart run` holds the VM).
+	bootLists int
+	booting   map[string]int
 }
 
 func newMac() *fakeMac { return &fakeMac{vms: map[string]bool{}, jobs: map[string]bool{}} }
@@ -75,7 +79,15 @@ func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byt
 			// launchctl submit -l LABEL -o LOG -e LOG -- tart run --no-graphics NAME
 			m.jobs[f[3]] = true
 			if _, ok := m.vms[f[len(f)-1]]; ok && !m.noBoot {
-				m.vms[f[len(f)-1]] = true
+				if m.bootLists > 0 {
+					if m.booting == nil {
+						m.booting = map[string]int{}
+					}
+					m.booting[f[len(f)-1]] = m.bootLists
+					m.bootLists = 0
+				} else {
+					m.vms[f[len(f)-1]] = true
+				}
 			}
 		}
 		return host.Result{}, nil
@@ -105,6 +117,16 @@ func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byt
 				st = "running"
 			}
 			rows = append(rows, row{n, r, st})
+		}
+		for n, left := range m.booting {
+			if left--; left <= 0 {
+				delete(m.booting, n)
+				if _, ok := m.vms[n]; ok {
+					m.vms[n] = true // visible as running from the next list
+				}
+			} else {
+				m.booting[n] = left
+			}
 		}
 		b, _ := json.Marshal(rows)
 		return host.Result{Stdout: b}, nil
@@ -288,7 +310,7 @@ func TestSSHPinning(t *testing.T) {
 	a := strings.Join(m.calls[0].Args, " ")
 	for _, w := range []string{
 		"StrictHostKeyChecking=yes", "UserKnownHostsFile=", "GlobalKnownHostsFile=/dev/null",
-		"BatchMode=yes", "-p 2222", "-J jump@10.0.0.1", "-- tartrunner@127.0.0.1", "IdentitiesOnly=yes",
+		"BatchMode=yes", "-p 2222", "ProxyCommand=ssh ", "ssh://jump@10.0.0.1", "-- tartrunner@127.0.0.1", "IdentitiesOnly=yes",
 	} {
 		if !strings.Contains(a, w) {
 			t.Errorf("ssh argv lacks %q: %s", w, a)
