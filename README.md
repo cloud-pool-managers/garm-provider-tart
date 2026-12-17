@@ -1,2 +1,221 @@
 # garm-provider-tart
-GARM external provider running ephemeral macOS runners as Tart VMs over SSH
+
+A [GARM](https://github.com/cloudbase/garm) external provider that runs
+**ephemeral macOS GitHub Actions runners as [Tart](https://tart.run) VMs** on
+one dedicated Apple-silicon Mac, driven over SSH from the GARM host.
+
+- One cloned VM per runner, deleted when GARM deletes the instance.
+- Runner registration is JIT/ephemeral, from the parameters GARM hands the
+  provider (metadata URL, callback URL, instance token, runner download).
+- At most **2 concurrent macOS VMs per Mac** (Apple's macOS licence). The cap
+  is enforced in code, across provider processes (a file lock); a third
+  `CreateInstance` is refused with a `NoCapacityError`.
+- SSH host key is **pinned** (`StrictHostKeyChecking=yes`, a dedicated
+  `known_hosts`, never `accept-new`); the SSH user is a dedicated unprivileged
+  account.
+- Every bootstrap field coming from GARM is treated as untrusted: allow-list
+  validation, no shell metacharacters ever reach a command line, secrets travel
+  on stdin only. Every wait is a configurable timeout.
+- Speaks GARM external-provider interface `v0.1.0` and `v0.1.1`, built on
+  [`garm-provider-common`](https://github.com/cloudbase/garm-provider-common).
+
+## How it works
+
+```
+garm-ci  --ssh (pinned key)-->  Mac:  tart clone / set / run --no-graphics
+                                       tart ip --wait / tart exec / stop / delete
+```
+
+`CreateInstance`: validate and render the guest script, take the lock, check
+the cap, `tart clone <image> <vm>`, `tart set` (cpu/memory/disk), `tart run
+--no-graphics` (detached), wait for an IP (`ip_timeout`), wait for the Tart
+guest agent (`agent_timeout`), then `tart exec -i <vm> /bin/bash -s` with the
+rendered script **on stdin** (`bootstrap_timeout`). Tart has no cloud-init, so
+this replaces user-data. The script downloads and checksum-checks the runner,
+fetches the JIT credentials from GARM's metadata service with the instance
+token (the token is never in a process argument list inside the guest either),
+starts `run.sh` detached, and reports status back to GARM's callback URL. Any
+failure after the clone deletes the VM again.
+
+VM name: `<vm_prefix><first 8 chars of pool id>-<GARM instance name>`.
+`ListInstances` filters by pool through that name; `RemoveAllInstances` and
+every lookup only ever touch VMs carrying `vm_prefix`. **If several GARM
+controllers share a Mac, give each a distinct `vm_prefix`.** (Note the 2-VM
+licence cap is per Mac, so sharing is not recommended.)
+
+## Mac host preparation
+
+1. Install Tart: `brew install cirruslabs/cli/tart` (the provider calls it by
+   absolute path, `tart_path`, default `/opt/homebrew/bin/tart`, because Homebrew's
+   directory is not on the non-login SSH `PATH`).
+2. Create a dedicated unprivileged user (no admin rights), e.g. `tartrunner`,
+   and enable *Remote Login* for it. Pull the base image once as that user, so
+   that clones are local and fast:
+   `tart pull ghcr.io/cirruslabs/macos-sequoia-base:latest`.
+   The Cirrus base images carry the Tart guest agent (needed for `tart exec`)
+   and an `admin` user (`guest_user`).
+3. Generate a key pair for the provider on the GARM host (see below) and put the
+   public key in `~tartrunner/.ssh/authorized_keys`. Restrict it:
+   `restrict ssh-ed25519 AAAA… garm-provider-tart` (the provider needs no
+   forwarding or tty).
+4. Note the Mac's host key fingerprint, to be compared out of band:
+   `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
+
+Sizing: a 10-core / 64 GiB Mac fits two VMs at the default 4 vCPU / 16 GiB each
+(`default_cpu`, `default_memory_mb`, overridable per pool).
+
+## Install on the GARM host (garm-ci)
+
+```sh
+go install github.com/go-fleettools/garm-provider-tart@latest   # or a release build
+install -m 0755 "$(go env GOPATH)/bin/garm-provider-tart" /opt/garm/providers.d/garm-provider-tart
+
+install -d -m 0750 -o garm /etc/garm/tart
+ssh-keygen -t ed25519 -N '' -C garm-provider-tart -f /etc/garm/tart/id_ed25519
+chown garm /etc/garm/tart/id_ed25519*
+```
+
+### Pinned host key
+
+Never use `ssh-keyscan` output without checking it against the fingerprint you
+noted on the Mac. Then write `known_hosts` yourself:
+
+```sh
+ssh-keyscan -p 2222 -t ed25519 127.0.0.1 > /etc/garm/tart/known_hosts   # [127.0.0.1]:2222 ssh-ed25519 AAAA…
+ssh-keygen -lf /etc/garm/tart/known_hosts     # must print the fingerprint noted on the Mac
+```
+
+### Reaching a Mac on a private network: reverse tunnel
+
+If the GARM host cannot route to the Mac (for instance garm-ci in a cloud and
+the Mac on a private LAN), have the **Mac** open the connection. A launchd
+agent on the Mac keeps `ssh -N -R 127.0.0.1:2222:127.0.0.1:22 tarttun@garm-ci`
+up; on garm-ci restrict that account with
+`restrict,port-forwarding,permitlisten="127.0.0.1:2222" ssh-ed25519 …`. The
+provider then connects to `127.0.0.1:2222` and still verifies the **Mac's**
+pinned host key (known_hosts entry `[127.0.0.1]:2222 ssh-ed25519 …`), so the
+tunnel account cannot impersonate the Mac. For a directly reachable Mac, use its
+address and port 22; for a bastion set `proxy_jump`.
+
+### Provider config: `/etc/garm/tart/provider.toml`
+
+```toml
+host = "127.0.0.1"
+port = 2222
+user = "tartrunner"
+key_file = "/etc/garm/tart/id_ed25519"
+known_hosts_file = "/etc/garm/tart/known_hosts"
+base_image = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+
+# optional (defaults shown)
+# proxy_jump = "jump@bastion.example.org"
+# ssh_path = "ssh"
+# tart_path = "/opt/homebrew/bin/tart"
+# allowed_images = []            # extra images a pool may request
+# vm_prefix = "garm-"
+# max_vms = 2                    # 1..2; Apple's licence allows 2 macOS VMs per Mac
+# guest_user = "admin"
+# default_cpu = 4
+# default_memory_mb = 16384
+# default_disk_gb = 0            # 0 = keep the image's size
+# max_cpu = 8
+# max_memory_mb = 16384
+# max_disk_gb = 200
+# lock_file = "/etc/garm/tart/garm-provider-tart.lock"
+
+# every wait is configurable (Go durations, 0 < d <= 24h)
+# command_timeout   = "60s"      # one ssh/tart command
+# clone_timeout     = "30m"      # tart clone (pulls the image if absent)
+# ip_timeout        = "5m"       # VM must get an IP
+# agent_timeout     = "5m"       # guest agent must answer
+# bootstrap_timeout = "15m"      # runner download + configuration
+# lock_timeout      = "10m"      # wait for another create to finish
+# poll_interval     = "2s"
+```
+
+Unknown keys are refused. If `max_vms` is above 2 the provider refuses to start.
+
+### Register the provider in GARM
+
+In `/etc/garm/config.toml`:
+
+```toml
+[[provider]]
+  name = "tart"
+  description = "macOS runners on Tart"
+  provider_type = "external"
+  disable_jit_config = false
+  [provider.external]
+    provider_executable = "/opt/garm/providers.d/garm-provider-tart"
+    config_file = "/etc/garm/tart/provider.toml"
+    interface_version = "v0.1.1"
+```
+
+Restart GARM. `GetConfigJSONSchema` / `GetExtraSpecsJSONSchema` document the
+config and the pool extra specs.
+
+## Create a pool
+
+```sh
+garm-cli pool add \
+  --repo <repo-id> \
+  --provider-name tart \
+  --image ghcr.io/cirruslabs/macos-sequoia-base:latest \
+  --flavor default \
+  --os-type darwin --os-arch arm64 \
+  --tags macos,tart \
+  --min-idle-runners 0 --max-runners 2 \
+  --extra-specs '{"cpu":4,"memory_mb":16384,"disk_gb":80}' \
+  --enabled
+```
+
+`--image` must be the `base_image` or listed in `allowed_images`; `--flavor`
+is a free label. Extra specs are strict (unknown keys are refused) and bounded
+by `max_cpu` / `max_memory_mb` / `max_disk_gb`. `--max-runners` above 2 only
+queues: the provider refuses the third concurrent VM.
+
+### Runner-group caveat for public repositories
+
+GitHub's default runner group does not serve **public** repositories for
+self-hosted runners unless the group explicitly allows them (organisation
+runner groups: *Allow public repositories*). Ephemeral runners on a Mac that
+executes workflow code are also a security risk for public repositories:
+anyone who can open a pull request can run code on the VM. Use a dedicated runner
+group restricted to the repositories you trust, and do not enable fork pull
+request workflows on it without approval.
+
+## Security model
+
+- The ssh argv is fixed and pinned (`-F /dev/null`, `BatchMode`,
+  `StrictHostKeyChecking=yes`, the provider's own `known_hosts`, key only, no
+  agent, no forwarding, no multiplexing).
+- The remote command line is composed only of words matching `[A-Za-z0-9._/:@=+,-]`;
+  anything else is refused before ssh is started.
+- Names, URLs, labels, tokens, checksums, file names and the CA bundle are
+  validated against allow-lists (CA bundles are parsed as PEM and re-encoded).
+  `runner_install_template` / `pre_install_scripts` overrides are not honoured.
+- The instance token and runner credentials reach the guest on stdin only and
+  are written with mode 0600; no `set -x` tracing.
+- Parsers (provider config, extra specs, validators, script rendering) are
+  fuzzed; the corpus is committed under `testdata/fuzz`. CI runs `govulncheck`.
+
+## Development
+
+```sh
+go test -race ./...
+go test ./provider -run '^$' -fuzz '^FuzzRenderBootstrap$' -fuzztime 30s
+```
+
+Tests drive the provider through an exec seam (`host.Runner`) that fakes `ssh`
+and `tart`: every command, the 2-VM cap, a VM that never gets an IP,
+idempotent delete of an unknown instance, and the secrets-not-in-argv property.
+
+## Not covered without a live Mac
+
+The real `tart` flags and JSON shapes, `tart exec -i` stdin behaviour, guest
+agent timing, the runner starting detached after `tart exec` returns, real SSH
+host-key pinning and the reverse tunnel, and the end-to-end flow inside GARM.
+
+## Licence
+
+BSD-3-Clause, see `LICENSE`.

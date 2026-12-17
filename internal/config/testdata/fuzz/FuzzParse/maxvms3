@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("host = \"h\"\nuser = \"u\"\nkey_file = \"/k\"\nknown_hosts_file = \"/kh\"\nbase_image = \"img\"\nmax_vms = 3\n")
