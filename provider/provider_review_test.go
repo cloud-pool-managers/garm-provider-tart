@@ -9,7 +9,7 @@ import (
 
 	gerrors "github.com/cloudbase/garm-provider-common/errors"
 
-	"github.com/go-fleettools/garm-provider-tart/internal/host"
+	"github.com/cloud-pool-managers/garm-provider-tart/internal/host"
 )
 
 // GARM matches provider instances to its database rows by Name (the
