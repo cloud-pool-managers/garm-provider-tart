@@ -289,6 +289,9 @@ func TestVMNeverRunningFailsCreateWithTheLog(t *testing.T) {
 	m.runLog = "Error: no GUI session"
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	// A sleeper that honours the context turns a deleted deadline check
+	// into a failed assertion instead of an endless poll.
+	p.Host().SetSleep(func(ctx context.Context, _ time.Duration) error { return ctx.Err() })
 	_, err := p.CreateInstance(ctx, bootstrap("nb"))
 	if err == nil || !strings.Contains(err.Error(), "no GUI session") || !strings.Contains(err.Error(), "not running") {
 		t.Fatalf("error: %v", err)

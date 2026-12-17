@@ -692,6 +692,7 @@ func TestWaitRunning(t *testing.T) {
 	// loop would poll forever instead of failing here.
 	short, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	h.SetSleep(func(ctx context.Context, _ time.Duration) error { return ctx.Err() })
 	if err := h.WaitRunning(short, "vm"); err == nil || !strings.Contains(err.Error(), "not running") {
 		t.Fatalf("never running: %v", err)
 	}
