@@ -46,6 +46,8 @@ systemInfo() {
 		"${STATUS_URL}/system-info/" || true
 }
 
+[ "$(id -un)" = "{{ .RunnerUsername }}" ] || fail "guest agent runs as another user than guest_user {{ .RunnerUsername }}"
+
 {{- if .CABundle }}
 sendStatus "installing CA bundle"
 CA_FILE="$(mktemp -t garm-ca)"

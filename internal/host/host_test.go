@@ -233,12 +233,62 @@ func TestStartDetachedSuffixAndErrors(t *testing.T) {
 	if err := h.StartDetached(context.Background(), "vm"); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.calls[0].remote(); got != "/opt/homebrew/bin/tart run --no-graphics vm </dev/null >/dev/null 2>&1 &" {
-		t.Fatalf("%q", got)
+	want := []string{
+		"/bin/mkdir -p /Users/tartrunner/.garm-provider-tart/logs",
+		"/bin/launchctl remove garm.tart.vm",
+		"/bin/launchctl submit -l garm.tart.vm -o /Users/tartrunner/.garm-provider-tart/logs/vm.log" +
+			" -e /Users/tartrunner/.garm-provider-tart/logs/vm.log -- /opt/homebrew/bin/tart run --no-graphics vm",
+	}
+	if len(f.calls) != len(want) {
+		t.Fatalf("%d calls: %v", len(f.calls), f.calls)
+	}
+	for i, w := range want {
+		if got := f.calls[i].remote(); got != w {
+			t.Fatalf("call %d: %q want %q", i, got, w)
+		}
+	}
+	// Each step's failure is reported (a stale label's removal is the exception).
+	for _, failing := range []string{"mkdir", "submit"} {
+		f.fn = func(c call) (Result, error) {
+			if strings.Contains(c.remote(), failing) {
+				return Result{}, errors.New("x")
+			}
+			return Result{}, nil
+		}
+		if err := h.StartDetached(context.Background(), "vm"); err == nil {
+			t.Fatalf("%s failure swallowed", failing)
+		}
+	}
+	f.fn = func(c call) (Result, error) {
+		if strings.Contains(c.remote(), "launchctl remove") {
+			return Result{}, errors.New("no such label")
+		}
+		return Result{}, nil
+	}
+	if err := h.StartDetached(context.Background(), "vm"); err != nil {
+		t.Fatalf("an absent stale label must not fail the start: %v", err)
+	}
+}
+
+func TestLogTail(t *testing.T) {
+	f := &fake{fn: func(call) (Result, error) {
+		return Result{Stdout: []byte("boom\x1b[0m\n" + strings.Repeat("x", 3000))}, nil
+	}}
+	h := newHost(t, "", f)
+	got := h.LogTail(context.Background(), "vm")
+	if len(got) != 2048 || strings.ContainsRune(got, 0x1b) {
+		t.Fatalf("not bounded/scrubbed: %d bytes", len(got))
+	}
+	if f.calls[0].remote() != "/usr/bin/tail -n 20 /Users/tartrunner/.garm-provider-tart/logs/vm.log" {
+		t.Fatalf("%q", f.calls[0].remote())
 	}
 	f.fn = func(call) (Result, error) { return Result{}, errors.New("x") }
-	if err := h.StartDetached(context.Background(), "vm"); err == nil {
-		t.Fatal("error swallowed")
+	if h.LogTail(context.Background(), "vm") != "" || h.LogTail(context.Background(), "a b") != "" {
+		t.Fatal("tail error/invalid name must give an empty tail")
+	}
+	f.fn = func(call) (Result, error) { return Result{Stdout: []byte("a\tb\nc")}, nil }
+	if got := h.LogTail(context.Background(), "vm"); got != "a b\nc" {
+		t.Fatalf("%q", got)
 	}
 }
 
@@ -406,8 +456,19 @@ func TestStopDeleteWords(t *testing.T) {
 	if err := h.Delete(context.Background(), "vm"); err != nil {
 		t.Fatalf("a failed stop must not fail delete: %v", err)
 	}
-	if len(f.calls) != 2 || !strings.HasSuffix(f.calls[1].remote(), "tart delete vm") {
+	wantDel := []string{
+		"/opt/homebrew/bin/tart stop vm",
+		"/bin/launchctl remove garm.tart.vm",
+		"/opt/homebrew/bin/tart delete vm",
+		"/bin/rm -f /Users/tartrunner/.garm-provider-tart/logs/vm.log",
+	}
+	if len(f.calls) != len(wantDel) {
 		t.Fatalf("%v", f.calls)
+	}
+	for i, w := range wantDel {
+		if got := f.calls[i].remote(); got != w {
+			t.Fatalf("call %d: %q want %q", i, got, w)
+		}
 	}
 	f.fn = func(c call) (Result, error) { return Result{}, errors.New("nope") }
 	if err := h.Delete(context.Background(), "vm"); err == nil {

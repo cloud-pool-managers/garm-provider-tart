@@ -159,7 +159,7 @@ func TestStartUnknownIsNotFound(t *testing.T) {
 
 func TestRunFailureCleansUp(t *testing.T) {
 	p, m := newProv(t, "")
-	m.failVerbs = map[string]bool{"run": true}
+	m.failVerbs = map[string]bool{"launchctl-submit": true}
 	if _, err := p.CreateInstance(context.Background(), bootstrap("r1")); err == nil {
 		t.Fatal("create succeeded although run failed")
 	}

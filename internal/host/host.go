@@ -98,8 +98,13 @@ func connectSeconds(d time.Duration) int {
 // (the remote side parses the line with the user's login shell); raw
 // shell syntax is never accepted from callers.
 func (h *Host) remote(ctx context.Context, timeout time.Duration, stdin []byte, suffix string, words ...string) (Result, error) {
+	return h.remoteBin(ctx, timeout, stdin, suffix, h.cfg.TartPath, words...)
+}
+
+// remoteBin is remote for any absolute binary path (launchctl, mkdir...).
+func (h *Host) remoteBin(ctx context.Context, timeout time.Duration, stdin []byte, suffix, bin string, words ...string) (Result, error) {
 	line := make([]string, 0, len(words)+1)
-	line = append(line, h.cfg.TartPath)
+	line = append(line, bin)
 	line = append(line, words...)
 	for _, w := range line {
 		if err := safe.ShellWord(w); err != nil {
@@ -183,16 +188,65 @@ func (h *Host) Resources(ctx context.Context, name string, cpu, memMB, diskGB in
 	return err
 }
 
-// StartDetached boots the VM headless, detached from the ssh session.
+// Fixed macOS system paths of the helpers used next to tart.
+const (
+	binLaunchctl = "/bin/launchctl"
+	binMkdir     = "/bin/mkdir"
+	binTail      = "/usr/bin/tail"
+	binRm        = "/bin/rm"
+)
+
+// Label is the launchd job label of one VM's `tart run`.
+func Label(name string) string { return "garm.tart." + name }
+
+// LogFile is the per-VM log of `tart run` (stdout and stderr).
+func (h *Host) LogFile(name string) string {
+	return strings.TrimRight(h.cfg.LogDir, "/") + "/" + name + ".log"
+}
+
+// StartDetached boots the VM headless under launchd, so that it survives the
+// end of the ssh session (a background job of a non-interactive session does
+// not reliably do so). The job is `launchctl submit`ted into the user's
+// launchd domain, with stdout/stderr in a per-VM log; Delete removes both.
 func (h *Host) StartDetached(ctx context.Context, name string) error {
 	if err := safe.VMName(name); err != nil {
 		return err
 	}
-	// The ssh session returns once the background job is forked; the VM's
-	// real state is read back by IP/agent polling.
-	_, err := h.remote(ctx, h.cfg.CommandTimeout.Duration, nil,
-		" </dev/null >/dev/null 2>&1 &", "run", "--no-graphics", name)
-	return err
+	to := h.cfg.CommandTimeout.Duration
+	if _, err := h.remoteBin(ctx, to, nil, "", binMkdir, "-p", h.cfg.LogDir); err != nil {
+		return err
+	}
+	// A leftover job with the same label (a failed earlier start) would make
+	// submit fail; removing an absent label is not an error worth reporting.
+	_, _ = h.remoteBin(ctx, to, nil, "", binLaunchctl, "remove", Label(name))
+	log := h.LogFile(name)
+	_, err := h.remoteBin(ctx, to, nil, "", binLaunchctl, "submit",
+		"-l", Label(name), "-o", log, "-e", log, "--", h.cfg.TartPath, "run", "--no-graphics", name)
+	if err != nil {
+		return fmt.Errorf("launchctl submit: %w", redact(err))
+	}
+	return nil
+}
+
+// LogTail returns the last lines of the VM's run log, for error messages.
+func (h *Host) LogTail(ctx context.Context, name string) string {
+	if safe.VMName(name) != nil {
+		return ""
+	}
+	res, err := h.remoteBin(ctx, h.cfg.CommandTimeout.Duration, nil, "", binTail, "-n", "20", h.LogFile(name))
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(res.Stdout))
+	if len(s) > 2048 {
+		s = s[len(s)-2048:]
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 && r != '\n' {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 // WaitIP polls `tart ip` until the VM has an address or IPTimeout passes.
@@ -281,12 +335,21 @@ func (h *Host) Stop(ctx context.Context, name string) error {
 	return err
 }
 
-// Delete stops (best effort) and deletes a VM.
+// Delete stops (best effort), removes the launchd job and the run log, and
+// deletes the VM. A failed stop is not fatal (the VM may already be stopped);
+// if the VM is really stuck, `tart delete` reports it.
 func (h *Host) Delete(ctx context.Context, name string) error {
 	if err := safe.VMName(name); err != nil {
 		return err
 	}
-	_, _ = h.remote(ctx, h.cfg.CommandTimeout.Duration, nil, "", "stop", name)
-	_, err := h.remote(ctx, h.cfg.CommandTimeout.Duration, nil, "", "delete", name)
-	return err
+	to := h.cfg.CommandTimeout.Duration
+	_, _ = h.remote(ctx, to, nil, "", "stop", name)
+	_, _ = h.remoteBin(ctx, to, nil, "", binLaunchctl, "remove", Label(name))
+	_, err := h.remote(ctx, to, nil, "", "delete", name)
+	if err != nil {
+		return err
+	}
+	// The VM is gone: the log has no further use. Best effort.
+	_, _ = h.remoteBin(ctx, to, nil, "", binRm, "-f", h.LogFile(name))
+	return nil
 }

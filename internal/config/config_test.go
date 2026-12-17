@@ -27,6 +27,29 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
+func TestLogDirAndBudget(t *testing.T) {
+	c, err := Parse([]byte(minimal), "/etc/garm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.LogDir != "/Users/tartrunner/.garm-provider-tart/logs" {
+		t.Fatalf("log_dir default %q", c.LogDir)
+	}
+	// lock 3m + clone 10m + ip 5m + agent 5m + bootstrap 10m + 10 x 60s.
+	if got := c.Budget(); got != 43*time.Minute {
+		t.Fatalf("budget %s", got)
+	}
+	c, err = Parse([]byte(minimal+"\nlog_dir = \"/var/log/garm-tart\""), "/etc/garm")
+	if err != nil || c.LogDir != "/var/log/garm-tart" {
+		t.Fatalf("explicit log_dir: %v %+v", err, c)
+	}
+	for _, bad := range []string{`"relative"`, `"/a b"`, `"/x;rm"`} {
+		if _, err := Parse([]byte(minimal+"\nlog_dir = "+bad), "/etc/garm"); err == nil {
+			t.Fatalf("log_dir %s accepted", bad)
+		}
+	}
+}
+
 func TestRejects(t *testing.T) {
 	cases := map[string]string{
 		"unknown key":    minimal + "\nbogus = 1",

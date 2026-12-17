@@ -58,6 +58,8 @@ type Config struct {
 	MaxVMs        int      `toml:"max_vms"`
 	LockFile      string   `toml:"lock_file"`
 	GuestUser     string   `toml:"guest_user"`
+	// LogDir is an absolute path ON THE MAC holding one `tart run` log per VM.
+	LogDir string `toml:"log_dir"`
 
 	// Resource bounds for the cpu/memory_mb/disk_gb extra specs.
 	MaxCPU      int `toml:"max_cpu"`
@@ -146,12 +148,26 @@ func (c *Config) defaults(dir string) {
 	setI(&c.DefaultCPU, 4)
 	setI(&c.DefaultMemoryMB, 16384)
 	setD(&c.CommandTimeout, 60*time.Second)
-	setD(&c.CloneTimeout, 30*time.Minute)
+	setD(&c.CloneTimeout, 10*time.Minute)
 	setD(&c.IPTimeout, 5*time.Minute)
 	setD(&c.AgentTimeout, 5*time.Minute)
-	setD(&c.BootstrapTimeout, 15*time.Minute)
-	setD(&c.LockTimeout, 10*time.Minute)
+	setD(&c.BootstrapTimeout, 10*time.Minute)
+	setD(&c.LockTimeout, 3*time.Minute)
+	if c.LogDir == "" && c.User != "" {
+		c.LogDir = "/Users/" + c.User + "/.garm-provider-tart/logs"
+	}
 	setD(&c.PollInterval, 2*time.Second)
+}
+
+// Budget is the worst-case wall time of one CreateInstance: every bounded
+// wait plus the short remote commands around them (list, set, mkdir, remove,
+// submit, ip and the failure cleanup). GARM's exec_timeout_seconds for this
+// provider must exceed it, or GARM SIGKILLs a create half-way.
+func (c *Config) Budget() time.Duration {
+	const shortCommands = 10
+	return c.LockTimeout.Duration + c.CloneTimeout.Duration + c.IPTimeout.Duration +
+		c.AgentTimeout.Duration + c.BootstrapTimeout.Duration +
+		shortCommands*c.CommandTimeout.Duration
 }
 
 // Validate checks every field against its allow-list.
@@ -163,6 +179,7 @@ func (c *Config) Validate() error {
 		{"host", safe.Host(c.Host)},
 		{"user", safe.User(c.User)},
 		{"tart_path", safe.RemotePath(c.TartPath)},
+		{"log_dir", safe.RemotePath(c.LogDir)},
 		{"base_image", safe.Image(c.BaseImage)},
 		{"guest_user", safe.User(c.GuestUser)},
 	}

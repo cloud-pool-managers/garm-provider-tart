@@ -91,10 +91,22 @@ func (p *Provider) resolve(ctx context.Context, arg string) (host.VM, bool, erro
 	return host.VM{}, false, nil
 }
 
+// bareName maps a VM name back to the name GARM chose (bootstrap Name):
+// GARM matches provider instances to its database rows by Name, so a
+// prefixed name would never match, and GARM would drop the row without
+// calling DeleteInstance, leaking the VM.
+func (p *Provider) bareName(vm string) string {
+	rest := strings.TrimPrefix(vm, p.cfg.VMPrefix)
+	if i := strings.IndexByte(rest, '-'); i == 8 {
+		return rest[i+1:]
+	}
+	return vm
+}
+
 func (p *Provider) instance(ctx context.Context, v host.VM) params.ProviderInstance {
 	pi := params.ProviderInstance{
 		ProviderID: v.Name,
-		Name:       v.Name,
+		Name:       p.bareName(v.Name),
 		OSType:     params.Darwin,
 		OSArch:     params.Arm64,
 		OSName:     "macOS",
@@ -138,28 +150,30 @@ func (p *Provider) CreateInstance(ctx context.Context, bp params.BootstrapInstan
 		return params.ProviderInstance{}, gerrors.NewBadRequestError("%s", err)
 	}
 
-	if err := p.cloneUnderCap(ctx, image, vm, spec); err != nil {
-		return params.ProviderInstance{}, err
-	}
+	attempted, err := p.cloneUnderCap(ctx, image, vm, spec)
 	ok := false
-	defer func() {
-		if !ok {
-			// Survive a cancelled ctx: a half-built VM would hold a licence slot.
-			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.cfg.CommandTimeout.Duration)
-			defer cancel()
-			_ = p.host.Delete(cctx, vm)
-		}
-	}()
-
-	if err := p.host.StartDetached(ctx, vm); err != nil {
+	if attempted {
+		// Armed as soon as a clone was ATTEMPTED, success or not: a remote
+		// `tart clone` can finish after the local ssh was killed, and a
+		// half-built VM would hold a licence slot. Survives a cancelled ctx.
+		defer func() {
+			if !ok {
+				cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.cfg.CommandTimeout.Duration*3)
+				defer cancel()
+				_ = p.host.Delete(cctx, vm)
+			}
+		}()
+	}
+	if err != nil {
 		return params.ProviderInstance{}, err
 	}
+
 	ip, err := p.host.WaitIP(ctx, vm)
 	if err != nil {
-		return params.ProviderInstance{}, fmt.Errorf("instance %s: %w", vm, err)
+		return params.ProviderInstance{}, p.withLog(ctx, vm, fmt.Errorf("instance %s: %w", vm, err))
 	}
 	if err := p.host.WaitAgent(ctx, vm); err != nil {
-		return params.ProviderInstance{}, fmt.Errorf("instance %s: %w", vm, err)
+		return params.ProviderInstance{}, p.withLog(ctx, vm, fmt.Errorf("instance %s: %w", vm, err))
 	}
 	if err := p.host.RunScript(ctx, vm, script); err != nil {
 		return params.ProviderInstance{}, fmt.Errorf("instance %s: runner bootstrap: %w", vm, err)
@@ -167,7 +181,7 @@ func (p *Provider) CreateInstance(ctx context.Context, bp params.BootstrapInstan
 	ok = true
 	return params.ProviderInstance{
 		ProviderID: vm,
-		Name:       vm,
+		Name:       bp.Name,
 		OSType:     params.Darwin,
 		OSArch:     params.Arm64,
 		OSName:     "macOS",
@@ -176,46 +190,72 @@ func (p *Provider) CreateInstance(ctx context.Context, bp params.BootstrapInstan
 	}, nil
 }
 
-// cloneUnderCap enforces the Apple licence limit. The count, the duplicate
-// check and the clone are serialised across provider processes by a flock;
-// once cloned, our VM counts towards the cap on its own (name prefix).
-func (p *Provider) cloneUnderCap(ctx context.Context, image, vm string, spec Spec) error {
+// withLog appends the tail of the VM's `tart run` log to err: the only
+// symptom of a VM that never booted is otherwise "no IP".
+func (p *Provider) withLog(ctx context.Context, vm string, err error) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.cfg.CommandTimeout.Duration)
+	defer cancel()
+	if tail := p.host.LogTail(cctx, vm); tail != "" {
+		return fmt.Errorf("%w; tart run log: %s", err, tail)
+	}
+	return err
+}
+
+// cloneUnderCap enforces the Apple licence limit and starts the VM. The
+// count, the duplicate check, the reaping of stale VMs, the clone and the
+// start are serialised across provider processes by one flock, so any owned
+// VM that is NOT running while we hold the lock is stale: it was left by a
+// create that was SIGKILLed (GARM exec_timeout), by a GARM restart, or by a
+// failed delete. It is reaped here, otherwise it would hold a licence slot
+// for ever (GARM never deletes a provider VM absent from its database).
+//
+// attempted reports that a clone was started (even if it failed): the caller
+// must then delete the VM on any later failure.
+func (p *Provider) cloneUnderCap(ctx context.Context, image, vm string, spec Spec) (attempted bool, err error) {
 	l, err := lock.Acquire(ctx, p.cfg.LockFile, p.cfg.LockTimeout.Duration, p.cfg.PollInterval.Duration)
 	if err != nil {
-		return fmt.Errorf("waiting for the provider lock: %w", err)
+		return false, fmt.Errorf("waiting for the provider lock: %w", err)
 	}
 	defer l.Release()
 
 	vms, err := p.host.List(ctx)
 	if err != nil {
-		return err
+		return false, err
+	}
+	for _, v := range vms {
+		if v.Name == vm {
+			return false, fmt.Errorf("instance %s already exists: %w", vm, gerrors.ErrDuplicateEntity)
+		}
 	}
 	used := 0
 	for _, v := range vms {
-		if v.Name == vm {
-			return gerrors.NewConflictError("instance %s already exists", vm)
+		if p.owned(v.Name) && !v.Running {
+			if err := p.host.Delete(ctx, v.Name); err == nil {
+				continue
+			}
+			// Could not reap it: it still holds a slot.
 		}
-		// Ours always count (a cloned-but-stopped VM is about to run); any
-		// foreign running VM counts too: the licence is per Mac.
+		// Ours always count; any foreign running VM counts too: the licence
+		// is per Mac.
 		if p.owned(v.Name) || v.Running {
 			used++
 		}
 	}
 	if used >= p.cfg.MaxVMs {
-		return gerrors.NewNoCapacityError(
+		return false, gerrors.NewNoCapacityError(
 			"refusing to create %s: %d macOS VM(s) already on this Mac and the licence allows at most %d concurrent",
 			vm, used, p.cfg.MaxVMs)
 	}
 	if err := p.host.Clone(ctx, image, vm); err != nil {
-		return err
+		return true, err
 	}
 	if err := p.host.Resources(ctx, vm, spec.CPU, spec.MemoryMB, spec.DiskGB); err != nil {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.cfg.CommandTimeout.Duration)
-		defer cancel()
-		_ = p.host.Delete(cctx, vm)
-		return err
+		return true, err
 	}
-	return nil
+	if err := p.host.StartDetached(ctx, vm); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // DeleteInstance is idempotent: an unknown instance is success.
@@ -285,6 +325,9 @@ func (p *Provider) Stop(ctx context.Context, instance string, _ bool) error {
 	}
 	if !found {
 		return gerrors.NewNotFoundError("instance %s not found", instance)
+	}
+	if !v.Running {
+		return nil // already stopped: `tart stop` would fail
 	}
 	return p.host.Stop(ctx, v.Name)
 }

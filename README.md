@@ -28,19 +28,44 @@ garm-ci  --ssh (pinned key)-->  Mac:  tart clone / set / run --no-graphics
 
 `CreateInstance`: validate and render the guest script, take the lock, check
 the cap, `tart clone <image> <vm>`, `tart set` (cpu/memory/disk), `tart run
---no-graphics` (detached), wait for an IP (`ip_timeout`), wait for the Tart
+--no-graphics` as a launchd job (`launchctl submit`, so it outlives the ssh
+session; its output goes to `<log_dir>/<vm>.log`, removed on delete), wait for an IP (`ip_timeout`), wait for the Tart
 guest agent (`agent_timeout`), then `tart exec -i <vm> /bin/bash -s` with the
 rendered script **on stdin** (`bootstrap_timeout`). Tart has no cloud-init, so
 this replaces user-data. The script downloads and checksum-checks the runner,
 fetches the JIT credentials from GARM's metadata service with the instance
 token (the token is never in a process argument list inside the guest either),
 starts `run.sh` detached, and reports status back to GARM's callback URL. Any
-failure after the clone deletes the VM again.
+failure after the clone starts (a failed clone included) deletes the VM, its
+launchd job and its log again; errors about IP/agent timeouts carry the tail of
+the `tart run` log.
+
+The instance reported to GARM has `Name` = the GARM instance name (GARM matches
+on it) and `ProviderID` = the VM name. A duplicate create exits 31
+(`ErrDuplicateEntity`) and leaves the existing VM alone. `StopInstance` is
+idempotent.
+
+**Reaper.** The create lock is held through clone and start, so an owned VM that
+is not running while the lock is held is stale (a killed create, a GARM restart)
+and is deleted at the next `CreateInstance`; if it cannot be deleted it still
+counts towards the 2-VM cap. The lock is held during a clone: a first clone that
+pulls the image makes other creates wait up to `lock_timeout`, so pre-pull with
+`tart pull`.
+
+**`exec_timeout_seconds`.** GARM kills the provider with SIGKILL at its
+`exec_timeout_seconds`; that must exceed the provider's worst case, the
+`Budget()` (lock + clone + ip + agent + bootstrap + 10 command timeouts, 43 min
+with the defaults). Set it above that, e.g. `exec_timeout_seconds = 3600` in the
+GARM provider block.
+
+**Guest user.** The bootstrap script refuses to run if the guest agent runs as
+another user than `guest_user`.
 
 VM name: `<vm_prefix><first 8 chars of pool id>-<GARM instance name>`.
 `ListInstances` filters by pool through that name; `RemoveAllInstances` and
 every lookup only ever touch VMs carrying `vm_prefix`. **If several GARM
-controllers share a Mac, give each a distinct `vm_prefix`.** (Note the 2-VM
+controllers or pool sets share a Mac, give each a distinct `vm_prefix`**
+(`RemoveAllInstances` deletes every VM with the prefix, regardless of pool). (Note the 2-VM
 licence cap is per Mac, so sharing is not recommended.)
 
 ## Mac host preparation
@@ -48,8 +73,9 @@ licence cap is per Mac, so sharing is not recommended.)
 1. Install Tart: `brew install cirruslabs/cli/tart` (the provider calls it by
    absolute path, `tart_path`, default `/opt/homebrew/bin/tart`, because Homebrew's
    directory is not on the non-login SSH `PATH`).
-2. Create a dedicated unprivileged user (no admin rights), e.g. `tartrunner`,
-   and enable *Remote Login* for it. Pull the base image once as that user, so
+2. Create a dedicated unprivileged (standard) user, e.g. `tartrunner`, with
+   automatic GUI login so that its `gui/<uid>` launchd domain exists (the
+   provider uses `launchctl submit` there), and enable *Remote Login* for it. Pull the base image once as that user, so
    that clones are local and fast:
    `tart pull ghcr.io/cirruslabs/macos-sequoia-base:latest`.
    The Cirrus base images carry the Tart guest agent (needed for `tart exec`)
@@ -121,15 +147,17 @@ base_image = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
 # max_cpu = 8
 # max_memory_mb = 16384
 # max_disk_gb = 200
-# lock_file = "/etc/garm/tart/garm-provider-tart.lock"
+# lock_file = "/var/lib/garm/garm-provider-tart.lock"  # must be writable by the GARM user;
+#                                 # the default sits next to this config file
+# log_dir = "/Users/tartrunner/.garm-provider-tart/logs"  # on the Mac: one <vm>.log per VM
 
 # every wait is configurable (Go durations, 0 < d <= 24h)
 # command_timeout   = "60s"      # one ssh/tart command
-# clone_timeout     = "30m"      # tart clone (pulls the image if absent)
+# clone_timeout     = "10m"      # tart clone (pulls the image if absent)
 # ip_timeout        = "5m"       # VM must get an IP
 # agent_timeout     = "5m"       # guest agent must answer
-# bootstrap_timeout = "15m"      # runner download + configuration
-# lock_timeout      = "10m"      # wait for another create to finish
+# bootstrap_timeout = "10m"      # runner download + configuration
+# lock_timeout      = "3m"       # wait for another create to finish
 # poll_interval     = "2s"
 ```
 
@@ -149,6 +177,7 @@ In `/etc/garm/config.toml`:
     provider_executable = "/opt/garm/providers.d/garm-provider-tart"
     config_file = "/etc/garm/tart/provider.toml"
     interface_version = "v0.1.1"
+    exec_timeout_seconds = 3600   # above the provider's Budget() of 43 min
 ```
 
 Restart GARM. `GetConfigJSONSchema` / `GetExtraSpecsJSONSchema` document the
@@ -213,7 +242,11 @@ idempotent delete of an unknown instance, and the secrets-not-in-argv property.
 ## Not covered without a live Mac
 
 The real `tart` flags and JSON shapes, `tart exec -i` stdin behaviour, guest
-agent timing, the runner starting detached after `tart exec` returns, real SSH
+agent timing, the runner starting detached after `tart exec` returns, the
+`launchctl submit` job surviving the ssh session and working in the `gui/<uid>`
+domain (verify on the real Mac), the non-JIT registration token still travelling
+on the provider's argv in the (non-default) non-JIT mode, stderr scrubbing
+beyond truncation, a disk-space pre-check, real SSH
 host-key pinning and the reverse tunnel, and the end-to-end flow inside GARM.
 
 ## Licence

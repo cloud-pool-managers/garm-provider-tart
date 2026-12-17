@@ -43,9 +43,13 @@ type fakeMac struct {
 	remotes  []string
 	// failVerbs makes every `tart <verb>` fail (error injection).
 	failVerbs map[string]bool
+	jobs      map[string]bool // launchd labels submitted
+	cloneLate bool            // clone registers the VM but reports failure
+	noBoot    bool            // launchctl submit succeeds but the VM never runs
+	runLog    string          // what `tail` of the run log returns
 }
 
-func newMac() *fakeMac { return &fakeMac{vms: map[string]bool{}} }
+func newMac() *fakeMac { return &fakeMac{vms: map[string]bool{}, jobs: map[string]bool{}} }
 
 func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byte) (host.Result, error) {
 	m.mu.Lock()
@@ -53,12 +57,37 @@ func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byt
 	m.calls = append(m.calls, call{name, append([]string(nil), args...), stdin})
 	remote := args[len(args)-1]
 	m.remotes = append(m.remotes, remote)
-	remote = strings.TrimSuffix(remote, " </dev/null >/dev/null 2>&1 &")
 	f := strings.Fields(remote)
+	fail := func(s string) (host.Result, error) { return host.Result{}, &host.ExitError{Code: 1, Stderr: s} }
+	switch f[0] {
+	case "/bin/mkdir", "/bin/rm":
+		return host.Result{}, nil
+	case "/usr/bin/tail":
+		return host.Result{Stdout: []byte(m.runLog)}, nil
+	case "/bin/launchctl":
+		if m.failVerbs["launchctl-"+f[1]] {
+			return fail("injected launchctl " + f[1] + " failure")
+		}
+		switch f[1] {
+		case "remove":
+			delete(m.jobs, f[2])
+		case "submit":
+			// launchctl submit -l LABEL -o LOG -e LOG -- tart run --no-graphics NAME
+			m.jobs[f[3]] = true
+			if _, ok := m.vms[f[len(f)-1]]; ok && !m.noBoot {
+				m.vms[f[len(f)-1]] = true
+			}
+		}
+		return host.Result{}, nil
+	}
 	if f[0] != tartBin {
 		return host.Result{}, &host.ExitError{Code: 127, Stderr: "not tart"}
 	}
-	fail := func(s string) (host.Result, error) { return host.Result{}, &host.ExitError{Code: 1, Stderr: s} }
+	if m.cloneLate && f[1] == "clone" {
+		// The remote clone finishes although the local ssh reports failure.
+		m.vms[f[3]] = false
+		return fail("ssh killed")
+	}
 	if m.failVerbs[f[1]] {
 		return fail("injected " + f[1] + " failure")
 	}
@@ -85,8 +114,6 @@ func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byt
 		if _, ok := m.vms[f[2]]; !ok {
 			return fail("no such vm")
 		}
-	case "run":
-		m.vms[f[3]] = true
 	case "ip":
 		if m.noIP || !m.vms[f[len(f)-1]] {
 			return fail("no ip")
