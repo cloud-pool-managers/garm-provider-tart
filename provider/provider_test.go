@@ -41,6 +41,8 @@ type fakeMac struct {
 	failExec bool
 	scripts  [][]byte
 	remotes  []string
+	// failVerbs makes every `tart <verb>` fail (error injection).
+	failVerbs map[string]bool
 }
 
 func newMac() *fakeMac { return &fakeMac{vms: map[string]bool{}} }
@@ -57,6 +59,9 @@ func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byt
 		return host.Result{}, &host.ExitError{Code: 127, Stderr: "not tart"}
 	}
 	fail := func(s string) (host.Result, error) { return host.Result{}, &host.ExitError{Code: 1, Stderr: s} }
+	if m.failVerbs[f[1]] {
+		return fail("injected " + f[1] + " failure")
+	}
 	switch f[1] {
 	case "list":
 		type row struct {
@@ -322,7 +327,9 @@ max_vms = 3
 func TestNoIPTimesOutAndCleansUp(t *testing.T) {
 	p, m := newProv(t, "")
 	m.noIP = true
-	_, err := p.CreateInstance(context.Background(), bootstrap("garm-a"))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := p.CreateInstance(ctx, bootstrap("garm-a"))
 	if !errors.Is(err, host.ErrNoIP) {
 		t.Fatalf("want ErrNoIP, got %v", err)
 	}

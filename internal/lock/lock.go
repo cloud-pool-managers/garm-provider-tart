@@ -13,6 +13,9 @@ import (
 	"time"
 )
 
+// flock is a seam so tests can inject errors a real file never yields.
+var flock = syscall.Flock
+
 // Lock is a held exclusive lock.
 type Lock struct{ f *os.File }
 
@@ -24,7 +27,7 @@ func Acquire(ctx context.Context, path string, timeout, poll time.Duration) (*Lo
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
 			return &Lock{f: f}, nil
 		}

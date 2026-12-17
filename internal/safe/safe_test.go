@@ -62,6 +62,41 @@ func TestHTTPURL(t *testing.T) {
 	}
 }
 
+func TestHTTPURLParseErrorAndBounds(t *testing.T) {
+	err := HTTPURL("meta", "http://host:abc/")
+	if err == nil || !strings.Contains(err.Error(), "meta") || !strings.Contains(err.Error(), "port") {
+		t.Fatalf("bad port must be a parse error naming the field, got %v", err)
+	}
+	long := "https://x/" + strings.Repeat("a", 2048-len("https://x/"))
+	if err := HTTPURL("u", long); err != nil {
+		t.Fatalf("2048 bytes refused: %v", err)
+	}
+	if err := HTTPURL("u", long+"a"); err == nil {
+		t.Fatal("2049 bytes accepted")
+	}
+	if err := HTTPURL("u", "https:///path"); err == nil {
+		t.Fatal("empty host accepted")
+	}
+}
+
+func TestErrorMessagesAreTruncated(t *testing.T) {
+	s40 := strings.Repeat("a", 39) + " "
+	err := ShellWord(s40)
+	if err == nil || strings.Contains(err.Error(), "...") || !strings.Contains(err.Error(), "command word") {
+		t.Fatalf("40-byte value must be quoted whole: %v", err)
+	}
+	err = ShellWord(s40 + "b")
+	if err == nil || !strings.Contains(err.Error(), strings.Repeat("a", 39)+" ...") {
+		t.Fatalf("41-byte value must be cut at 40: %v", err)
+	}
+	if err := ShellWord("a_b-c.d/e:f@g=h+i,j"); err != nil {
+		t.Fatalf("valid word refused: %v", err)
+	}
+	if err := ShellWord("a b"); err == nil {
+		t.Fatal("invalid word accepted")
+	}
+}
+
 func FuzzValidators(f *testing.F) {
 	for _, s := range []string{"garm-a", "a b", "$(id)", "ghcr.io/x:1", "\x00", "https://x/y"} {
 		f.Add(s)

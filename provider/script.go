@@ -130,9 +130,9 @@ func canonicalCA(bundle []byte) (string, error) {
 		if _, err := x509.ParseCertificate(blk.Bytes); err != nil {
 			return "", fmt.Errorf("CA bundle: %w", err)
 		}
-		if err := pem.Encode(&out, &pem.Block{Type: "CERTIFICATE", Bytes: blk.Bytes}); err != nil {
-			return "", err
-		}
+		// EncodeToMemory cannot fail for a header-less block; there is no
+		// error path to guard.
+		out.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: blk.Bytes}))
 		n++
 	}
 	if n == 0 || len(bytes.TrimSpace(rest)) != 0 {

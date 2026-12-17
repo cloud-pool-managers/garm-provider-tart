@@ -18,6 +18,11 @@ import (
 
 var osExit = os.Exit
 
+// loadProvider builds the provider from its config file (replaceable in tests).
+var loadProvider = func(path, controllerID string) (any, error) {
+	return provider.NewFromFile(path, controllerID)
+}
+
 func main() { osExit(run()) }
 
 func run() int {
@@ -29,7 +34,7 @@ func run() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	prov, err := provider.NewFromFile(env.ProviderConfigFile, env.ControllerID)
+	prov, err := loadProvider(env.ProviderConfigFile, env.ControllerID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loading provider config:", err)
 		return 1
