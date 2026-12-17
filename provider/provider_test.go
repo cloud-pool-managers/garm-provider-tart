@@ -371,7 +371,9 @@ func TestNoIPTimesOutAndCleansUp(t *testing.T) {
 func TestAgentNeverReadyCleansUp(t *testing.T) {
 	p, m := newProv(t, "")
 	m.agentBad = 1 << 20
-	if _, err := p.CreateInstance(context.Background(), bootstrap("garm-a")); err == nil ||
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := p.CreateInstance(ctx, bootstrap("garm-a")); err == nil ||
 		!strings.Contains(err.Error(), "guest agent") {
 		t.Fatalf("want guest agent error, got %v", err)
 	}

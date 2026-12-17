@@ -282,9 +282,14 @@ func TestLogTail(t *testing.T) {
 	if f.calls[0].remote() != "/usr/bin/tail -n 20 /Users/tartrunner/.garm-provider-tart/logs/vm.log" {
 		t.Fatalf("%q", f.calls[0].remote())
 	}
-	f.fn = func(call) (Result, error) { return Result{}, errors.New("x") }
-	if h.LogTail(context.Background(), "vm") != "" || h.LogTail(context.Background(), "a b") != "" {
-		t.Fatal("tail error/invalid name must give an empty tail")
+	f.fn = func(call) (Result, error) { return Result{Stdout: []byte("partial")}, errors.New("x") }
+	if h.LogTail(context.Background(), "vm") != "" {
+		t.Fatal("a failed tail must give an empty tail")
+	}
+	before := len(f.calls)
+	f.fn = func(call) (Result, error) { return Result{Stdout: []byte("leak")}, nil }
+	if h.LogTail(context.Background(), "a b") != "" || h.LogTail(context.Background(), "-x") != "" || len(f.calls) != before {
+		t.Fatal("an invalid name must give an empty tail without any command")
 	}
 	f.fn = func(call) (Result, error) { return Result{Stdout: []byte("a\tb\nc")}, nil }
 	if got := h.LogTail(context.Background(), "vm"); got != "a b\nc" {

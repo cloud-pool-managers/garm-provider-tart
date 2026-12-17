@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	gerrors "github.com/cloudbase/garm-provider-common/errors"
 
@@ -187,7 +188,9 @@ func TestNoIPErrorCarriesTheRunLog(t *testing.T) {
 	p, m := newProv(t, "")
 	m.noIP = true
 	m.runLog = "Error: Virtualization.framework: no GUI session"
-	_, err := p.CreateInstance(context.Background(), bootstrap("l1"))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := p.CreateInstance(ctx, bootstrap("l1"))
 	if err == nil || !strings.Contains(err.Error(), "no GUI session") {
 		t.Fatalf("log tail missing: %v", err)
 	}
@@ -200,7 +203,9 @@ func TestAgentTimeoutCarriesTheRunLog(t *testing.T) {
 	p, m := newProv(t, "")
 	m.agentBad = 1 << 30
 	m.runLog = "agent log line"
-	_, err := p.CreateInstance(context.Background(), bootstrap("l2"))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := p.CreateInstance(ctx, bootstrap("l2"))
 	if err == nil || !strings.Contains(err.Error(), "agent log line") {
 		t.Fatalf("log tail missing: %v", err)
 	}
