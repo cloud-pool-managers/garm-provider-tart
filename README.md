@@ -54,20 +54,50 @@ pulls the image makes other creates wait up to `lock_timeout`, so pre-pull with
 
 **`exec_timeout_seconds`.** GARM kills the provider with SIGKILL at its
 `exec_timeout_seconds`; that must exceed the provider's worst case, the
-`Budget()` (lock + clone + ip + agent + bootstrap + 10 command timeouts + 4 per
-VM reaped under the lock + 3 for the cleanup of a failed create + 1 for the wait
-until the VM is seen running, 55 min with the defaults). Set it above that, e.g. `exec_timeout_seconds = 3600` in the
-GARM provider block.
+`Budget()` (lock + clone + ip + agent + bootstrap + 19 command timeouts + 8 per
+VM reaped under the lock; the 19 cover list, set, mkdir, leftover-job removal,
+the job wrapper write, submit, the wait until the VM is seen running (2), the
+overshoot of the ip and agent polls, the log tail of the failing wait, and 8 for
+the cleanup of a failed create, which is a full delete; 69 min with the
+defaults). Set it above that, e.g. `exec_timeout_seconds = 4200` in the GARM
+provider block.
 
 **Guest user.** The bootstrap script refuses to run if the guest agent runs as
 another user than `guest_user`.
 
-VM name: `<vm_prefix><first 8 chars of pool id>-<GARM instance name>`.
-`ListInstances` filters by pool through that name; `RemoveAllInstances` and
-every lookup only ever touch VMs carrying `vm_prefix`. **If several GARM
-controllers or pool sets share a Mac, give each a distinct `vm_prefix`**
-(`RemoveAllInstances` deletes every VM with the prefix, regardless of pool). (Note the 2-VM
-licence cap is per Mac, so sharing is not recommended.)
+VM name: `<vm_prefix><8 hex chars of SHA-256(controller id)>-<first 8 chars of
+pool id>-<GARM instance name>`. `ListInstances` filters by pool through that
+name; `RemoveAllInstances`, every lookup, and the create-time reaper only ever
+touch VMs of THIS GARM controller: two controllers sharing a Mac (even with the
+same `vm_prefix`) do not see each other's VMs. `RemoveAllInstances` deletes
+every VM of the controller, regardless of pool. (The 2-VM licence cap is per
+Mac, so sharing a Mac is still not recommended.)
+
+**Name length.** A Tart VM name is at most 63 characters, so the GARM instance
+name may be at most `63 - len(vm_prefix) - 18` characters: 40 with the default
+`garm-` prefix, 29 with the longest allowed prefix (16 characters). A longer name
+is refused by `CreateInstance` with a bad-request error. GARM's default names
+(`garm-` plus a random suffix) are far below that, but set a short `vm_prefix`
+if your pools use long runner name prefixes.
+
+**Job wrapper.** Each VM runs under a launchd job whose command is a small
+fixed script (`<log_dir>/wrapper-<sha8>.sh`, named after the first 8 hex of the
+SHA-256 of its content, written once through a temporary file and `mv`, never
+rewritten in place under a running job) that runs
+`tart run` and then removes the job's own label. Without it, launchd relaunches
+a `launchctl submit` job that ran 10 s or more even after a clean exit, so a VM
+stopped with `tart stop` would boot again.
+
+## Upgrading from v0.1.0
+
+v0.1.0 → v0.2.0: drain the pool (or `tart delete` its VMs) before upgrading;
+v0.1.0-named VMs are not recognised. v0.1.0 named VMs
+`<vm_prefix><pool8>-<name>`, without the controller hash. This version owns
+only VMs named exactly `<vm_prefix><8 hex of this controller>-<pool8>-<name>`:
+lookups, the create-time reaper, the 2-VM cap's reaping, `ListInstances` and
+`RemoveAllInstances` touch nothing else, so an operator's own VM that shares
+the prefix (say `garm-sonoma14-base`) is never deleted. A leftover v0.1.0 VM
+must be deleted by hand with `tart delete`.
 
 ## Mac host preparation
 
@@ -178,7 +208,7 @@ In `/etc/garm/config.toml`:
     provider_executable = "/opt/garm/providers.d/garm-provider-tart"
     config_file = "/etc/garm/tart/provider.toml"
     interface_version = "v0.1.1"
-    exec_timeout_seconds = 3600   # above the provider's Budget() of 55 min
+    exec_timeout_seconds = 4200   # above the provider's Budget() of 69 min
 ```
 
 Restart GARM. `GetConfigJSONSchema` / `GetExtraSpecsJSONSchema` document the

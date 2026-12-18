@@ -2,6 +2,8 @@ package host
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -238,7 +240,30 @@ const (
 	binMkdir     = "/bin/mkdir"
 	binTail      = "/usr/bin/tail"
 	binRm        = "/bin/rm"
+	binTee       = "/usr/bin/tee"
+	binMv        = "/bin/mv"
+	binSh        = "/bin/sh"
 )
+
+// WrapperScript is what every VM's launchd job runs: $1 label, $2 launchctl,
+// $3 tart, $4 VM name. It runs the VM in the foreground, then removes the
+// job's own label so that launchd does not relaunch a VM that was shut down
+// (or crashed), and returns tart's exit status. Fixed text: no bootstrap
+// field is ever interpolated into it.
+const WrapperScript = `#!/bin/sh
+"$3" run --no-graphics "$4"
+rc=$?
+"$2" remove "$1"
+exit $rc
+`
+
+// WrapperFile is where the job wrapper is stored on the Mac: its name carries
+// the first 8 hex digits of the SHA-256 of WrapperScript, so a changed script
+// is a new file and a file a running job executes is never rewritten.
+func (h *Host) WrapperFile() string {
+	sum := sha256.Sum256([]byte(WrapperScript))
+	return strings.TrimRight(h.cfg.LogDir, "/") + "/wrapper-" + hex.EncodeToString(sum[:4]) + ".sh"
+}
 
 // Label is the launchd job label of one VM's `tart run`.
 func Label(name string) string { return "garm.tart." + name }
@@ -262,10 +287,25 @@ func (h *Host) StartDetached(ctx context.Context, name string) error {
 	}
 	// A leftover job with the same label (a failed earlier start) would make
 	// submit fail; removing an absent label is not an error worth reporting.
-	h.removeJob(ctx, name)
+	_, _ = h.remoteBin(ctx, to, nil, "", binLaunchctl, "remove", Label(name))
+	// The job runs a tiny wrapper that removes its own label once `tart run`
+	// has exited. A `launchctl submit` job is otherwise relaunched whenever it
+	// ends after 10 s or more (launchd's unconditional KeepAlive), so a VM
+	// shut down cleanly with `tart stop` would boot again. The wrapper is
+	// written with tee (stdin) to a per-VM temporary name, then renamed into
+	// its content-addressed place (atomic), so no shell syntax crosses ssh and
+	// a running job never sees a half-written or rewritten script.
+	script := h.WrapperFile()
+	tmp := script + "." + name + ".tmp"
+	if _, err := h.remoteBin(ctx, to, []byte(WrapperScript), "", binTee, tmp); err != nil {
+		return fmt.Errorf("writing the job wrapper: %w", redact(err))
+	}
+	if _, err := h.remoteBin(ctx, to, nil, "", binMv, tmp, script); err != nil {
+		return fmt.Errorf("installing the job wrapper: %w", redact(err))
+	}
 	log := h.LogFile(name)
 	_, err := h.remoteBin(ctx, to, nil, "", binLaunchctl, "submit",
-		"-l", Label(name), "-o", log, "-e", log, "--", h.cfg.TartPath, "run", "--no-graphics", name)
+		"-l", Label(name), "-o", log, "-e", log, "--", binSh, script, Label(name), binLaunchctl, h.cfg.TartPath, name)
 	if err != nil {
 		return fmt.Errorf("launchctl submit: %w", redact(err))
 	}
@@ -397,34 +437,83 @@ func (h *Host) WaitRunning(ctx context.Context, name string) error {
 	}
 }
 
-// removeJob removes the VM's launchd job. `launchctl submit` keeps a job
-// alive "in the event of failure" (launchctl(1)), so the job must go BEFORE the
-// VM is stopped, or launchd relaunches `tart run` in between. Removing an
-// absent label is not an error worth reporting.
-func (h *Host) removeJob(ctx context.Context, name string) {
-	_, _ = h.remoteBin(ctx, h.cfg.CommandTimeout.Duration, nil, "", binLaunchctl, "remove", Label(name))
+// removeJob removes the VM's launchd job and VERIFIES it is gone: a job that
+// survives keeps relaunching `tart run` for a VM that is being deleted.
+//
+// Order: callers stop the VM FIRST. `launchctl remove` makes launchd terminate
+// the job's process with SIGTERM (launchctl(1), "remove"), and `tart run` only
+// handles SIGINT for a clean shutdown (Tart's Run.swift installs the SIGINT
+// handler; the PR #3 reviewers cite Run.swift:679), so removing the job first
+// killed the VM abruptly and the following `tart stop` failed with "not
+// running".
+//
+// A bare `launchctl submit` job is relaunched even after a clean exit once it
+// has run 10 s (measured by the PR #4 reviewer), which would boot the stopped
+// VM again and have this removal kill it hard. StartDetached therefore runs
+// `tart run` through WrapperScript, which removes the job's own label as soon
+// as `tart run` returns: after a graceful `tart stop` the job is already gone
+// and this function only verifies that. If the stop failed or the wrapper
+// could not remove the label, the removal below (SIGTERM) is the fallback.
+//
+// A remove is checked with `launchctl list <label>`: a command failure there
+// means the label is absent (success); a successful list means the job
+// survived, and it is removed once more before giving up.
+func (h *Host) removeJob(ctx context.Context, name string) error {
+	to := h.cfg.CommandTimeout.Duration
+	for attempt := 0; attempt < 2; attempt++ {
+		_, rmErr := h.remoteBin(ctx, to, nil, "", binLaunchctl, "remove", Label(name))
+		_, lsErr := h.remoteBin(ctx, to, nil, "", binLaunchctl, "list", Label(name))
+		if lsErr != nil {
+			var ee *ExitError
+			if errors.As(lsErr, &ee) && ee.Code != 255 {
+				return nil // launchctl ran and does not know the label: gone
+			}
+			return fmt.Errorf("launchctl list %s: %w", Label(name), redact(lsErr))
+		}
+		if attempt == 1 {
+			return fmt.Errorf("launchd job %s survived launchctl remove (remove: %v)", Label(name), rmErr)
+		}
+	}
+	return nil
 }
 
-// Stop removes the launchd job, then shuts the VM down.
+// stopVM runs `tart stop`; a VM that is not running is not an error (the job
+// removal or the guest may have ended it already).
+func (h *Host) stopVM(ctx context.Context, name string) error {
+	_, err := h.remote(ctx, h.cfg.CommandTimeout.Duration, nil, "", "stop", name)
+	var ee *ExitError
+	if err != nil && errors.As(err, &ee) && strings.Contains(strings.ToLower(ee.Stderr), "not running") {
+		return nil
+	}
+	return err
+}
+
+// Stop shuts the VM down gracefully, then removes the launchd job so that it
+// cannot be relaunched, then stops once more (see removeJob).
 func (h *Host) Stop(ctx context.Context, name string) error {
 	if err := safe.VMName(name); err != nil {
 		return err
 	}
-	h.removeJob(ctx, name)
-	_, err := h.remote(ctx, h.cfg.CommandTimeout.Duration, nil, "", "stop", name)
-	return err
+	_ = h.stopVM(ctx, name)
+	if err := h.removeJob(ctx, name); err != nil {
+		return err
+	}
+	return h.stopVM(ctx, name)
 }
 
-// Delete removes the launchd job, stops (best effort), deletes the VM and
-// removes the run log. A failed stop is not fatal (the VM may already be
-// stopped); if the VM is really stuck, `tart delete` reports it.
+// Delete stops the VM (best effort), removes the launchd job (an error leaves
+// the VM in place, for GARM or the reaper to retry), stops again, deletes the
+// VM and removes the run log.
 func (h *Host) Delete(ctx context.Context, name string) error {
 	if err := safe.VMName(name); err != nil {
 		return err
 	}
 	to := h.cfg.CommandTimeout.Duration
-	h.removeJob(ctx, name)
-	_, _ = h.remote(ctx, to, nil, "", "stop", name)
+	_ = h.stopVM(ctx, name)
+	if err := h.removeJob(ctx, name); err != nil {
+		return err
+	}
+	_ = h.stopVM(ctx, name)
 	_, err := h.remote(ctx, to, nil, "", "delete", name)
 	if err != nil {
 		return err

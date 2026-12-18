@@ -51,6 +51,9 @@ type fakeMac struct {
 	// times before it runs (submit returns before `tart run` holds the VM).
 	bootLists int
 	booting   map[string]int
+	// stubborn: the next N `launchctl remove` of an existing job fail and
+	// leave it in place.
+	stubborn int
 }
 
 func newMac() *fakeMac { return &fakeMac{vms: map[string]bool{}, jobs: map[string]bool{}} }
@@ -64,7 +67,7 @@ func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byt
 	f := strings.Fields(remote)
 	fail := func(s string) (host.Result, error) { return host.Result{}, &host.ExitError{Code: 1, Stderr: s} }
 	switch f[0] {
-	case "/bin/mkdir", "/bin/rm":
+	case "/bin/mkdir", "/bin/rm", "/usr/bin/tee", "/bin/mv":
 		return host.Result{}, nil
 	case "/usr/bin/tail":
 		return host.Result{Stdout: []byte(m.runLog)}, nil
@@ -73,7 +76,15 @@ func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byt
 			return fail("injected launchctl " + f[1] + " failure")
 		}
 		switch f[1] {
+		case "list":
+			if !m.jobs[f[2]] {
+				return host.Result{}, &host.ExitError{Code: 113, Stderr: "Could not find service"}
+			}
 		case "remove":
+			if m.stubborn > 0 && m.jobs[f[2]] {
+				m.stubborn--
+				return host.Result{}, nil
+			}
 			delete(m.jobs, f[2])
 		case "submit":
 			// launchctl submit -l LABEL -o LOG -e LOG -- tart run --no-graphics NAME
@@ -240,14 +251,14 @@ func TestCreateGetListDeleteLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "garm-11111111-garm-abc"
+	want := p.scope() + "11111111-garm-abc"
 	if inst.ProviderID != want || inst.Status != params.InstanceRunning || inst.OSType != params.Darwin ||
 		len(inst.Addresses) != 1 || inst.Addresses[0].Address != "192.168.64.7" {
 		t.Fatalf("unexpected instance %+v", inst)
 	}
 	if m.count("clone ghcr.io/cirruslabs/macos-sequoia-base:latest "+want) != 1 ||
 		m.count("set "+want+" --cpu 4 --memory 16384") != 1 ||
-		m.count("run --no-graphics "+want) != 1 || m.count("exec -i "+want+" /bin/bash -s") != 1 {
+		m.count("/logs/wrapper-") < 1 || m.count(".sh garm.tart."+want+" /bin/launchctl ") != 1 || m.count("exec -i "+want+" /bin/bash -s") != 1 {
 		t.Fatalf("missing tart commands: %v", m.remotes)
 	}
 	got, err := p.GetInstance(ctx, want)
@@ -439,7 +450,7 @@ func TestCancelledContextStillCleansUp(t *testing.T) {
 func TestDeleteUnknownIsIdempotent(t *testing.T) {
 	p, m := newProv(t, "")
 	ctx := context.Background()
-	if err := p.DeleteInstance(ctx, "garm-11111111-ghost"); err != nil {
+	if err := p.DeleteInstance(ctx, p.scope()+"11111111-ghost"); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.DeleteInstance(ctx, "ghost"); err != nil {

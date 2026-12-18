@@ -22,7 +22,7 @@ func TestInstanceNameIsTheGarmName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vm := "garm-11111111-garm-abc123"
+	vm := p.scope() + "11111111-garm-abc123"
 	if pi.Name != "garm-abc123" || pi.ProviderID != vm {
 		t.Fatalf("create: Name=%q ProviderID=%q", pi.Name, pi.ProviderID)
 	}
@@ -53,7 +53,7 @@ func TestLifecycleStartsAndRemovesTheLaunchdJob(t *testing.T) {
 	if _, err := p.CreateInstance(ctx, bootstrap("j1")); err != nil {
 		t.Fatal(err)
 	}
-	label := host.Label("garm-11111111-j1")
+	label := host.Label(p.scope() + "11111111-j1")
 	if !m.jobs[label] {
 		t.Fatalf("no launchd job submitted: %v", m.jobs)
 	}
@@ -178,7 +178,7 @@ func TestStopIsIdempotent(t *testing.T) {
 		t.Fatalf("stop of a stopped VM: %v", err)
 	}
 	m.vms[vm] = true
-	if err := p.Stop(ctx, vm, false); err != nil || m.vms[vm] || m.count("tart stop") != 1 {
+	if err := p.Stop(ctx, vm, false); err != nil || m.vms[vm] || m.count("tart stop") != 2 {
 		t.Fatalf("stop of a running VM: %v %v", err, m.vms)
 	}
 }

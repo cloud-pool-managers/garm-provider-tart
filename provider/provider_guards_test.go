@@ -83,7 +83,7 @@ func TestVMNameGuards(t *testing.T) {
 }
 
 func seedOwned(p *Provider, m *fakeMac, name string, running bool) string {
-	vm := p.cfg.VMPrefix + "11111111-" + name
+	vm := p.scope() + "11111111-" + name
 	m.vms[vm] = running
 	return vm
 }

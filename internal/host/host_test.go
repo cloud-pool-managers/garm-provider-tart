@@ -3,6 +3,8 @@ package host
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -37,11 +39,16 @@ func (c call) remote() string { return c.args[len(c.args)-1] }
 type fake struct {
 	calls []call
 	fn    func(c call) (Result, error)
+	// jobAlive: `launchctl list LABEL` finds the job (it survived a remove).
+	jobAlive bool
 }
 
 func (f *fake) Run(_ context.Context, name string, args []string, stdin []byte) (Result, error) {
 	c := call{name, args, stdin}
 	f.calls = append(f.calls, c)
+	if strings.HasPrefix(c.remote(), "/bin/launchctl list ") && !f.jobAlive {
+		return Result{}, &ExitError{Code: 113, Stderr: "Could not find service"}
+	}
 	if f.fn != nil {
 		return f.fn(c)
 	}
@@ -233,11 +240,19 @@ func TestStartDetachedSuffixAndErrors(t *testing.T) {
 	if err := h.StartDetached(context.Background(), "vm"); err != nil {
 		t.Fatal(err)
 	}
+	sum := sha256.Sum256([]byte(WrapperScript))
+	final := "/Users/tartrunner/.garm-provider-tart/logs/wrapper-" + hex.EncodeToString(sum[:])[:8] + ".sh"
 	want := []string{
 		"/bin/mkdir -p /Users/tartrunner/.garm-provider-tart/logs",
 		"/bin/launchctl remove garm.tart.vm",
+		"/usr/bin/tee " + final + ".vm.tmp",
+		"/bin/mv " + final + ".vm.tmp " + final,
 		"/bin/launchctl submit -l garm.tart.vm -o /Users/tartrunner/.garm-provider-tart/logs/vm.log" +
-			" -e /Users/tartrunner/.garm-provider-tart/logs/vm.log -- /opt/homebrew/bin/tart run --no-graphics vm",
+			" -e /Users/tartrunner/.garm-provider-tart/logs/vm.log -- /bin/sh" +
+			" " + final + " garm.tart.vm /bin/launchctl /opt/homebrew/bin/tart vm",
+	}
+	if string(f.calls[2].stdin) != WrapperScript {
+		t.Fatalf("the wrapper is not written on stdin: %q", f.calls[2].stdin)
 	}
 	if len(f.calls) != len(want) {
 		t.Fatalf("%d calls: %v", len(f.calls), f.calls)
@@ -248,7 +263,7 @@ func TestStartDetachedSuffixAndErrors(t *testing.T) {
 		}
 	}
 	// Each step's failure is reported (a stale label's removal is the exception).
-	for _, failing := range []string{"mkdir", "submit"} {
+	for _, failing := range []string{"mkdir", "/usr/bin/tee", "/bin/mv", "submit"} {
 		f.fn = func(c call) (Result, error) {
 			if strings.Contains(c.remote(), failing) {
 				return Result{}, errors.New("x")
@@ -448,7 +463,7 @@ func TestRunScriptStdinOnly(t *testing.T) {
 func TestStopDeleteWords(t *testing.T) {
 	f := &fake{}
 	h := newHost(t, "", f)
-	if err := h.Stop(context.Background(), "vm"); err != nil || f.calls[1].remote() != "/opt/homebrew/bin/tart stop vm" {
+	if err := h.Stop(context.Background(), "vm"); err != nil || f.calls[0].remote() != "/opt/homebrew/bin/tart stop vm" || len(f.calls) != 4 {
 		t.Fatalf("%v %v", err, f.calls)
 	}
 	f.calls = nil
@@ -462,7 +477,9 @@ func TestStopDeleteWords(t *testing.T) {
 		t.Fatalf("a failed stop must not fail delete: %v", err)
 	}
 	wantDel := []string{
+		"/opt/homebrew/bin/tart stop vm",
 		"/bin/launchctl remove garm.tart.vm",
+		"/bin/launchctl list garm.tart.vm",
 		"/opt/homebrew/bin/tart stop vm",
 		"/opt/homebrew/bin/tart delete vm",
 		"/bin/rm -f /Users/tartrunner/.garm-provider-tart/logs/vm.log",
@@ -646,10 +663,11 @@ func TestJumpChainAndQuoting(t *testing.T) {
 	}
 }
 
-// launchd restarts a `launchctl submit` job "in the event of failure"
-// (launchctl(1)); stopping the VM first lets it relaunch `tart run` before the
-// job is gone. The job is removed first, in Stop and in Delete.
-func TestJobIsRemovedBeforeTheVMIsStopped(t *testing.T) {
+// `launchctl remove` SIGTERMs the job (launchctl(1)) and `tart run` shuts the
+// guest down cleanly only on SIGINT, so the VM is stopped BEFORE the job is
+// removed; a relaunch in between is SIGTERMed by the remove and the second
+// stop finds it already down.
+func TestVMIsStoppedBeforeTheJobIsRemoved(t *testing.T) {
 	for _, op := range []string{"stop", "delete"} {
 		f := &fake{}
 		h := newHost(t, "", f)
@@ -662,12 +680,86 @@ func TestJobIsRemovedBeforeTheVMIsStopped(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := f.calls[0].remote(); got != "/bin/launchctl remove garm.tart.vm" {
-			t.Fatalf("%s: first command %q, want the job removal", op, got)
+		if got := f.calls[0].remote(); got != "/opt/homebrew/bin/tart stop vm" {
+			t.Fatalf("%s: first command %q, want the clean stop", op, got)
 		}
-		if got := f.calls[1].remote(); got != "/opt/homebrew/bin/tart stop vm" {
-			t.Fatalf("%s: second command %q", op, got)
+		if got := f.calls[1].remote(); got != "/bin/launchctl remove garm.tart.vm" {
+			t.Fatalf("%s: second command %q, want the job removal", op, got)
 		}
+	}
+}
+
+// "VM not running" from tart stop (the job already gone, or a stopped VM) is
+// not an error; any other stop failure of Stop is.
+func TestStopNotRunningIsNotAnError(t *testing.T) {
+	notRunning := func(c call) (Result, error) {
+		if strings.Contains(c.remote(), "tart stop") {
+			return Result{}, &ExitError{Code: 1, Stderr: "VM \"vm\" is not running"}
+		}
+		return Result{}, nil
+	}
+	f := &fake{fn: notRunning}
+	h := newHost(t, "", f)
+	if err := h.Stop(context.Background(), "vm"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if err := h.Delete(context.Background(), "vm"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	f.fn = func(c call) (Result, error) {
+		if strings.Contains(c.remote(), "tart stop") {
+			return Result{}, &ExitError{Code: 1, Stderr: "disk error"}
+		}
+		return Result{}, nil
+	}
+	if err := h.Stop(context.Background(), "vm"); err == nil {
+		t.Fatal("a real stop failure was swallowed")
+	}
+}
+
+// A job that survives launchctl remove is an error, retried once, and the
+// VM is never deleted under a live job.
+func TestSurvivingJobIsAnError(t *testing.T) {
+	f := &fake{jobAlive: true}
+	h := newHost(t, "", f)
+	if err := h.Stop(context.Background(), "vm"); err == nil || !strings.Contains(err.Error(), "survived") {
+		t.Fatalf("stop: %v", err)
+	}
+	removes := 0
+	for _, c := range f.calls {
+		if strings.Contains(c.remote(), "launchctl remove") {
+			removes++
+		}
+	}
+	if removes != 2 {
+		t.Fatalf("%d removes, want 2 attempts", removes)
+	}
+	f.calls = nil
+	if err := h.Delete(context.Background(), "vm"); err == nil {
+		t.Fatal("delete with a surviving job must fail")
+	}
+	for _, c := range f.calls {
+		if strings.Contains(c.remote(), "tart delete") {
+			t.Fatal("VM deleted under a live job")
+		}
+	}
+	// ssh itself failing on the check is an error, not "gone".
+	f2 := &fake{fn: func(c call) (Result, error) {
+		if strings.Contains(c.remote(), "launchctl remove") {
+			return Result{}, nil
+		}
+		return Result{}, nil
+	}}
+	h2 := newHost(t, "", f2)
+	f2.jobAlive = true
+	f2.fn = func(c call) (Result, error) {
+		if strings.Contains(c.remote(), "launchctl list") {
+			return Result{}, &ExitError{Code: 255, Stderr: "ssh: connection refused"}
+		}
+		return Result{}, nil
+	}
+	if err := h2.Stop(context.Background(), "vm"); err == nil {
+		t.Fatal("an unreadable job state was taken for gone")
 	}
 }
 

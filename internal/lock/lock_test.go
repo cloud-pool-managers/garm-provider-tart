@@ -105,6 +105,9 @@ func TestTimeoutIsReportedNotContext(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	_, err = Acquire(ctx, p, 100*time.Millisecond, 5*time.Millisecond)
+	if err != nil && !strings.Contains(err.Error(), "another CreateInstance holds") {
+		t.Fatalf("want the another-CreateInstance-holds error, got %v", err)
+	}
 	if err == nil || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "holds") {
 		t.Fatalf("want the lock timeout error, got %v", err)
 	}
@@ -124,5 +127,20 @@ func TestContextCancel(t *testing.T) {
 	cancel()
 	if _, err := Acquire(ctx, p, time.Minute, 10*time.Millisecond); err == nil {
 		t.Fatal("cancelled ctx acquired")
+	}
+}
+
+// Releasing a lock that was never taken (nil or zero) is a no-op, not a panic.
+func TestReleaseOfAnUntakenLockIsANoop(t *testing.T) {
+	var nilLock *Lock
+	for name, l := range map[string]*Lock{"nil": nilLock, "zero": {}} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s lock: Release panicked: %v", name, r)
+				}
+			}()
+			l.Release()
+		}()
 	}
 }
