@@ -126,3 +126,18 @@ func TestContextCancel(t *testing.T) {
 		t.Fatal("cancelled ctx acquired")
 	}
 }
+
+// Releasing a lock that was never taken (nil or zero) is a no-op, not a panic.
+func TestReleaseOfAnUntakenLockIsANoop(t *testing.T) {
+	var nilLock *Lock
+	for name, l := range map[string]*Lock{"nil": nilLock, "zero": {}} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s lock: Release panicked: %v", name, r)
+				}
+			}()
+			l.Release()
+		}()
+	}
+}

@@ -134,3 +134,50 @@ func TestDeleteWithSurvivingJobKeepsTheVM(t *testing.T) {
 		t.Fatalf("not cleaned: %v %v", m.vms, m.jobs)
 	}
 }
+
+// A lock that cannot be taken fails create and Start before any VM command.
+func TestLockTimeoutRefusesCreateAndStart(t *testing.T) {
+	p, m := newProv(t, "")
+	vm := seedOwned(p, m, "s", false)
+	held, err := lock.Acquire(context.Background(), p.cfg.LockFile, time.Second, 5*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	p.cfg.LockTimeout.Duration = 100 * time.Millisecond
+	if _, err := p.CreateInstance(context.Background(), bootstrap("c")); err == nil || !strings.Contains(err.Error(), "provider lock") {
+		t.Fatalf("create: %v", err)
+	}
+	if err := p.Start(context.Background(), vm); err == nil || !strings.Contains(err.Error(), "provider lock") {
+		t.Fatalf("start: %v", err)
+	}
+	if len(m.jobs) != 0 {
+		t.Fatalf("a job was submitted without the lock: %v", m.jobs)
+	}
+}
+
+// A failing launchctl submit fails Start.
+func TestStartSubmitFailure(t *testing.T) {
+	p, m := newProv(t, "")
+	vm := seedOwned(p, m, "s", false)
+	m.failVerbs = map[string]bool{"launchctl-submit": true}
+	if err := p.Start(context.Background(), vm); err == nil {
+		t.Fatal("submit failure swallowed")
+	}
+	// Only the resolve listed the VMs: a failed submit does not go on to wait.
+	if n := m.count("tart list"); n != 1 {
+		t.Fatalf("%d tart list calls, want 1 (no WaitRunning after a failed submit)", n)
+	}
+}
+
+// A name outside our scope is returned as is, even when it has the shape
+// <8 chars>-<name>.
+func TestBareNameLeavesForeignNamesAlone(t *testing.T) {
+	p, _ := newProv(t, "")
+	if got := p.bareName("abcdefgh-foo"); got != "abcdefgh-foo" {
+		t.Fatalf("%q", got)
+	}
+	if got := p.bareName(p.scope() + "11111111-foo"); got != "foo" {
+		t.Fatalf("%q", got)
+	}
+}

@@ -50,6 +50,9 @@ func Acquire(ctx context.Context, path string, timeout, poll time.Duration) (*Lo
 
 // Release drops the lock.
 func (l *Lock) Release() {
+	if l == nil || l.f == nil {
+		return
+	}
 	_ = syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
 	_ = l.f.Close()
 }
