@@ -37,8 +37,8 @@ func TestLogDirAndBudget(t *testing.T) {
 	if c.LogDir != "/Users/tartrunner/.garm-provider-tart/logs" {
 		t.Fatalf("log_dir default %q", c.LogDir)
 	}
-	// lock 3m + clone 10m + ip 5m + agent 5m + bootstrap 10m + (10 short
-	// + 2 reaps x 8 + 19 fixed commands) x 60s = 33 + 35 min.
+	// lock 3m + clone 10m + ip 5m + agent 5m + bootstrap 10m = 33 min of waits,
+	// plus (20 fixed commands + 2 reaps x 8) x 60s = 36 min: 33 + 36 = 69 min.
 	if got := c.Budget(); got != 69*time.Minute {
 		t.Fatalf("budget %s", got)
 	}
