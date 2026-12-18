@@ -58,7 +58,7 @@ pulls the image makes other creates wait up to `lock_timeout`, so pre-pull with
 VM reaped under the lock; the 19 cover list, set, mkdir, leftover-job removal,
 the job wrapper write, submit, the wait until the VM is seen running (2), the
 overshoot of the ip and agent polls, the log tail of the failing wait, and 8 for
-the cleanup of a failed create, which is a full delete; 68 min with the
+the cleanup of a failed create, which is a full delete; 69 min with the
 defaults). Set it above that, e.g. `exec_timeout_seconds = 4200` in the GARM
 provider block.
 
@@ -81,23 +81,23 @@ is refused by `CreateInstance` with a bad-request error. GARM's default names
 if your pools use long runner name prefixes.
 
 **Job wrapper.** Each VM runs under a launchd job whose command is a small
-fixed script (`<log_dir>/run-vm.sh`, rewritten at every start) that runs
+fixed script (`<log_dir>/wrapper-<sha8>.sh`, named after the first 8 hex of the
+SHA-256 of its content, written once through a temporary file and `mv`, never
+rewritten in place under a running job) that runs
 `tart run` and then removes the job's own label. Without it, launchd relaunches
 a `launchctl submit` job that ran 10 s or more even after a clean exit, so a VM
 stopped with `tart stop` would boot again.
 
 ## Upgrading from v0.1.0
 
-v0.1.0 named VMs `<vm_prefix><pool8>-<name>`, without the controller hash.
-This version also recognises those names when they have the shape
-`<vm_prefix><8 characters>-<name>` and `<name>` does not itself start with an
-8-character group and a dash (which is the shape of another controller's VM):
-`DeleteInstance`, `GetInstance`, the create-time reaper, `RemoveAllInstances`
-and the 2-VM cap treat them as ours, and `ListInstances` of a pool lists its
-legacy VMs. If two v0.1.0 controllers shared one Mac and one prefix they could
-not tell their VMs apart then, and cannot now: upgrade such controllers
-together, or delete the legacy VMs by hand first. New VMs always carry the
-controller hash.
+v0.1.0 → v0.2.0: drain the pool (or `tart delete` its VMs) before upgrading;
+v0.1.0-named VMs are not recognised. v0.1.0 named VMs
+`<vm_prefix><pool8>-<name>`, without the controller hash. This version owns
+only VMs named exactly `<vm_prefix><8 hex of this controller>-<pool8>-<name>`:
+lookups, the create-time reaper, the 2-VM cap's reaping, `ListInstances` and
+`RemoveAllInstances` touch nothing else, so an operator's own VM that shares
+the prefix (say `garm-sonoma14-base`) is never deleted. A leftover v0.1.0 VM
+must be deleted by hand with `tart delete`.
 
 ## Mac host preparation
 
@@ -208,7 +208,7 @@ In `/etc/garm/config.toml`:
     provider_executable = "/opt/garm/providers.d/garm-provider-tart"
     config_file = "/etc/garm/tart/provider.toml"
     interface_version = "v0.1.1"
-    exec_timeout_seconds = 4200   # above the provider's Budget() of 68 min
+    exec_timeout_seconds = 4200   # above the provider's Budget() of 69 min
 ```
 
 Restart GARM. `GetConfigJSONSchema` / `GetExtraSpecsJSONSchema` document the

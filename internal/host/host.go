@@ -2,6 +2,8 @@ package host
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -239,6 +241,7 @@ const (
 	binTail      = "/usr/bin/tail"
 	binRm        = "/bin/rm"
 	binTee       = "/usr/bin/tee"
+	binMv        = "/bin/mv"
 	binSh        = "/bin/sh"
 )
 
@@ -254,9 +257,12 @@ rc=$?
 exit $rc
 `
 
-// WrapperFile is where the job wrapper is stored on the Mac.
+// WrapperFile is where the job wrapper is stored on the Mac: its name carries
+// the first 8 hex digits of the SHA-256 of WrapperScript, so a changed script
+// is a new file and a file a running job executes is never rewritten.
 func (h *Host) WrapperFile() string {
-	return strings.TrimRight(h.cfg.LogDir, "/") + "/run-vm.sh"
+	sum := sha256.Sum256([]byte(WrapperScript))
+	return strings.TrimRight(h.cfg.LogDir, "/") + "/wrapper-" + hex.EncodeToString(sum[:4]) + ".sh"
 }
 
 // Label is the launchd job label of one VM's `tart run`.
@@ -286,10 +292,16 @@ func (h *Host) StartDetached(ctx context.Context, name string) error {
 	// has exited. A `launchctl submit` job is otherwise relaunched whenever it
 	// ends after 10 s or more (launchd's unconditional KeepAlive), so a VM
 	// shut down cleanly with `tart stop` would boot again. The wrapper is
-	// written with tee (stdin), so no shell syntax crosses ssh.
+	// written with tee (stdin) to a per-VM temporary name, then renamed into
+	// its content-addressed place (atomic), so no shell syntax crosses ssh and
+	// a running job never sees a half-written or rewritten script.
 	script := h.WrapperFile()
-	if _, err := h.remoteBin(ctx, to, []byte(WrapperScript), "", binTee, script); err != nil {
+	tmp := script + "." + name + ".tmp"
+	if _, err := h.remoteBin(ctx, to, []byte(WrapperScript), "", binTee, tmp); err != nil {
 		return fmt.Errorf("writing the job wrapper: %w", redact(err))
+	}
+	if _, err := h.remoteBin(ctx, to, nil, "", binMv, tmp, script); err != nil {
+		return fmt.Errorf("installing the job wrapper: %w", redact(err))
 	}
 	log := h.LogFile(name)
 	_, err := h.remoteBin(ctx, to, nil, "", binLaunchctl, "submit",

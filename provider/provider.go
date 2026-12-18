@@ -73,38 +73,10 @@ func (p *Provider) vmName(poolID, name string) (string, error) {
 }
 
 // owned reports whether the VM belongs to this controller (not merely to
-// this prefix).
+// this prefix): `<vm_prefix><8 hex of this controller>-...` exactly. Nothing
+// else (an operator's own VM, a v0.1.0-named one) is ever resolved, reaped,
+// counted as ours, listed or removed.
 func (p *Provider) owned(name string) bool { return strings.HasPrefix(name, p.scope()) }
-
-// groupDash reports whether s starts with 8 alphanumeric characters and a dash.
-func groupDash(s string) bool {
-	if len(s) < 9 || s[8] != '-' {
-		return false
-	}
-	for i := 0; i < 8; i++ {
-		c := s[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
-			return false
-		}
-	}
-	return true
-}
-
-// legacy reports whether the name has the v0.1.0 shape
-// `<vm_prefix><pool8>-<name>` (no controller hash). Another controller's VM
-// (`<vm_prefix><hash8>-<pool8>-<name>`) has a second 8-character group and is
-// NOT legacy: a GARM instance name never starts with one.
-func (p *Provider) legacy(name string) bool {
-	rest, ok := strings.CutPrefix(name, p.cfg.VMPrefix)
-	if !ok || !groupDash(rest) || len(rest) == 9 {
-		return false
-	}
-	return !groupDash(rest[9:])
-}
-
-// mine is owned or legacy: every VM this controller must resolve, reap and
-// count, so that an upgrade from v0.1.0 leaks none.
-func (p *Provider) mine(name string) bool { return p.owned(name) || p.legacy(name) }
 
 // resolve maps GARM's instance argument (ProviderID = VM name, or the bare
 // instance name) to one of our VMs. It returns "" when there is none.
@@ -118,7 +90,7 @@ func (p *Provider) resolve(ctx context.Context, arg string) (host.VM, bool, erro
 	}
 	var match *host.VM
 	for i, v := range vms {
-		if !p.mine(v.Name) {
+		if !p.owned(v.Name) {
 			continue
 		}
 		if v.Name == arg {
@@ -139,9 +111,6 @@ func (p *Provider) resolve(ctx context.Context, arg string) (host.VM, bool, erro
 // prefixed name would never match, and GARM would drop the row without
 // calling DeleteInstance, leaking the VM.
 func (p *Provider) bareName(vm string) string {
-	if p.legacy(vm) && !p.owned(vm) {
-		return vm[len(p.cfg.VMPrefix)+9:]
-	}
 	if !p.owned(vm) {
 		return vm
 	}
@@ -279,7 +248,7 @@ func (p *Provider) cloneUnderCap(ctx context.Context, image, vm string, spec Spe
 	}
 	used := 0
 	for _, v := range vms {
-		if p.mine(v.Name) && !v.Running {
+		if p.owned(v.Name) && !v.Running {
 			if err := p.host.Delete(ctx, v.Name); err == nil {
 				continue
 			}
@@ -287,7 +256,7 @@ func (p *Provider) cloneUnderCap(ctx context.Context, image, vm string, spec Spe
 		}
 		// Ours always count; any foreign running VM counts too: the licence
 		// is per Mac.
-		if p.mine(v.Name) || v.Running {
+		if p.owned(v.Name) || v.Running {
 			used++
 		}
 	}
@@ -345,11 +314,9 @@ func (p *Provider) ListInstances(ctx context.Context, poolID string) ([]params.P
 		return nil, err
 	}
 	prefix := p.scope() + poolID[:8] + "-"
-	legacyPrefix := p.cfg.VMPrefix + poolID[:8] + "-"
 	out := []params.ProviderInstance{}
 	for _, v := range vms {
-		if strings.HasPrefix(v.Name, prefix) ||
-			(strings.HasPrefix(v.Name, legacyPrefix) && p.legacy(v.Name)) {
+		if strings.HasPrefix(v.Name, prefix) {
 			out = append(out, p.instance(ctx, v))
 		}
 	}
@@ -364,7 +331,7 @@ func (p *Provider) RemoveAllInstances(ctx context.Context) error {
 	}
 	var first error
 	for _, v := range vms {
-		if !p.mine(v.Name) {
+		if !p.owned(v.Name) {
 			continue
 		}
 		if err := p.host.Delete(ctx, v.Name); err != nil && first == nil {

@@ -3,6 +3,8 @@ package host
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -238,13 +240,16 @@ func TestStartDetachedSuffixAndErrors(t *testing.T) {
 	if err := h.StartDetached(context.Background(), "vm"); err != nil {
 		t.Fatal(err)
 	}
+	sum := sha256.Sum256([]byte(WrapperScript))
+	final := "/Users/tartrunner/.garm-provider-tart/logs/wrapper-" + hex.EncodeToString(sum[:])[:8] + ".sh"
 	want := []string{
 		"/bin/mkdir -p /Users/tartrunner/.garm-provider-tart/logs",
 		"/bin/launchctl remove garm.tart.vm",
-		"/usr/bin/tee /Users/tartrunner/.garm-provider-tart/logs/run-vm.sh",
+		"/usr/bin/tee " + final + ".vm.tmp",
+		"/bin/mv " + final + ".vm.tmp " + final,
 		"/bin/launchctl submit -l garm.tart.vm -o /Users/tartrunner/.garm-provider-tart/logs/vm.log" +
 			" -e /Users/tartrunner/.garm-provider-tart/logs/vm.log -- /bin/sh" +
-			" /Users/tartrunner/.garm-provider-tart/logs/run-vm.sh garm.tart.vm /bin/launchctl /opt/homebrew/bin/tart vm",
+			" " + final + " garm.tart.vm /bin/launchctl /opt/homebrew/bin/tart vm",
 	}
 	if string(f.calls[2].stdin) != WrapperScript {
 		t.Fatalf("the wrapper is not written on stdin: %q", f.calls[2].stdin)
@@ -258,7 +263,7 @@ func TestStartDetachedSuffixAndErrors(t *testing.T) {
 		}
 	}
 	// Each step's failure is reported (a stale label's removal is the exception).
-	for _, failing := range []string{"mkdir", "/usr/bin/tee", "submit"} {
+	for _, failing := range []string{"mkdir", "/usr/bin/tee", "/bin/mv", "submit"} {
 		f.fn = func(c call) (Result, error) {
 			if strings.Contains(c.remote(), failing) {
 				return Result{}, errors.New("x")

@@ -166,20 +166,21 @@ const (
 	// a second stop, delete, log removal.
 	BudgetCommandsPerReap = 8
 	// BudgetFixedCommands: list 1, set 1, mkdir 1, leftover-job removal 1,
-	// job wrapper write 1, submit 1, WaitRunning 2 (its deadline is
-	// command_timeout and the last list may start just before it), WaitIP 1,
-	// WaitAgent 1 (each poll loop overshoots its deadline by one command), the
-	// log tail of the failing wait 1, and the failure cleanup, a Delete under a
-	// context of BudgetCommandsPerReap command timeouts.
-	BudgetFixedCommands = 4 + 1 + 1 + 2 + 1 + 1 + 1 + BudgetCommandsPerReap
+	// job wrapper install 2 (tee to a temporary name, then mv), submit 1,
+	// WaitRunning 2 (its deadline is command_timeout and the last list may
+	// start just before it), WaitIP 1, WaitAgent 1 (each poll loop overshoots
+	// its deadline by one command), the log tail of the failing wait 1, and the
+	// failure cleanup, a Delete under a context of BudgetCommandsPerReap
+	// command timeouts.
+	BudgetFixedCommands = 4 + 2 + 1 + 2 + 1 + 1 + 1 + BudgetCommandsPerReap
 )
 
 // Budget is the worst-case wall time of one CreateInstance: every bounded
 // wait plus the short remote commands around them (list, set, mkdir, remove,
-// submit, ip), the reaping of stale VMs under the lock (up to max_vms of them,
-// four commands each: job removal, stop, delete, log removal), the wait for
-// the VM to be seen running, and the cleanup of a failed create (a Delete under
-// a context of three command timeouts). GARM's exec_timeout_seconds for this
+// the wrapper write, submit, ip), the reaping of stale VMs under the lock (up to
+// max_vms of them, BudgetCommandsPerReap commands each), the wait for the VM to
+// be seen running, and the cleanup of a failed create (a Delete under a context
+// of BudgetCommandsPerReap command timeouts). GARM's exec_timeout_seconds for this
 // provider must exceed it, or GARM SIGKILLs a create half-way.
 func (c *Config) Budget() time.Duration {
 	commands := BudgetFixedCommands + c.MaxVMs*BudgetCommandsPerReap
