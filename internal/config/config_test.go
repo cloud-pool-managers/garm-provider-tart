@@ -38,7 +38,7 @@ func TestLogDirAndBudget(t *testing.T) {
 		t.Fatalf("log_dir default %q", c.LogDir)
 	}
 	// lock 3m + clone 10m + ip 5m + agent 5m + bootstrap 10m + (10 short
-	// + 2 reaps x 8 + 19 fixed commands) x 60s = 33 + 35 min.
+	// + 2 reaps x 8 + 20 fixed commands) x 60s = 33 + 36 min.
 	if got := c.Budget(); got != 69*time.Minute {
 		t.Fatalf("budget %s", got)
 	}
