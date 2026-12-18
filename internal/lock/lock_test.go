@@ -105,6 +105,9 @@ func TestTimeoutIsReportedNotContext(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	_, err = Acquire(ctx, p, 100*time.Millisecond, 5*time.Millisecond)
+	if err != nil && !strings.Contains(err.Error(), "another CreateInstance holds") {
+		t.Fatalf("want the another-CreateInstance-holds error, got %v", err)
+	}
 	if err == nil || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "holds") {
 		t.Fatalf("want the lock timeout error, got %v", err)
 	}

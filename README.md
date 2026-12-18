@@ -54,12 +54,13 @@ pulls the image makes other creates wait up to `lock_timeout`, so pre-pull with
 
 **`exec_timeout_seconds`.** GARM kills the provider with SIGKILL at its
 `exec_timeout_seconds`; that must exceed the provider's worst case, the
-`Budget()` (lock + clone + ip + agent + bootstrap + 13 command timeouts + 8 per
-VM reaped under the lock; the 13 cover list, set, mkdir, leftover-job removal,
-submit, the wait until the VM is seen running (2), the overshoot of the ip and
-agent polls, the log tail of the failing wait, and 3 for the cleanup of a failed
-create; 62 min with the defaults). Set it above that, e.g. `exec_timeout_seconds = 3900` in the
-GARM provider block.
+`Budget()` (lock + clone + ip + agent + bootstrap + 19 command timeouts + 8 per
+VM reaped under the lock; the 19 cover list, set, mkdir, leftover-job removal,
+the job wrapper write, submit, the wait until the VM is seen running (2), the
+overshoot of the ip and agent polls, the log tail of the failing wait, and 8 for
+the cleanup of a failed create, which is a full delete; 68 min with the
+defaults). Set it above that, e.g. `exec_timeout_seconds = 4200` in the GARM
+provider block.
 
 **Guest user.** The bootstrap script refuses to run if the guest agent runs as
 another user than `guest_user`.
@@ -71,6 +72,32 @@ touch VMs of THIS GARM controller: two controllers sharing a Mac (even with the
 same `vm_prefix`) do not see each other's VMs. `RemoveAllInstances` deletes
 every VM of the controller, regardless of pool. (The 2-VM licence cap is per
 Mac, so sharing a Mac is still not recommended.)
+
+**Name length.** A Tart VM name is at most 63 characters, so the GARM instance
+name may be at most `63 - len(vm_prefix) - 18` characters: 40 with the default
+`garm-` prefix, 29 with the longest allowed prefix (16 characters). A longer name
+is refused by `CreateInstance` with a bad-request error. GARM's default names
+(`garm-` plus a random suffix) are far below that, but set a short `vm_prefix`
+if your pools use long runner name prefixes.
+
+**Job wrapper.** Each VM runs under a launchd job whose command is a small
+fixed script (`<log_dir>/run-vm.sh`, rewritten at every start) that runs
+`tart run` and then removes the job's own label. Without it, launchd relaunches
+a `launchctl submit` job that ran 10 s or more even after a clean exit, so a VM
+stopped with `tart stop` would boot again.
+
+## Upgrading from v0.1.0
+
+v0.1.0 named VMs `<vm_prefix><pool8>-<name>`, without the controller hash.
+This version also recognises those names when they have the shape
+`<vm_prefix><8 characters>-<name>` and `<name>` does not itself start with an
+8-character group and a dash (which is the shape of another controller's VM):
+`DeleteInstance`, `GetInstance`, the create-time reaper, `RemoveAllInstances`
+and the 2-VM cap treat them as ours, and `ListInstances` of a pool lists its
+legacy VMs. If two v0.1.0 controllers shared one Mac and one prefix they could
+not tell their VMs apart then, and cannot now: upgrade such controllers
+together, or delete the legacy VMs by hand first. New VMs always carry the
+controller hash.
 
 ## Mac host preparation
 
@@ -181,7 +208,7 @@ In `/etc/garm/config.toml`:
     provider_executable = "/opt/garm/providers.d/garm-provider-tart"
     config_file = "/etc/garm/tart/provider.toml"
     interface_version = "v0.1.1"
-    exec_timeout_seconds = 3900   # above the provider's Budget() of 62 min
+    exec_timeout_seconds = 4200   # above the provider's Budget() of 68 min
 ```
 
 Restart GARM. `GetConfigJSONSchema` / `GetExtraSpecsJSONSchema` document the

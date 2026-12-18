@@ -73,10 +73,15 @@ func TestStartHoldsTheLockUntilRunning(t *testing.T) {
 	m.bootLists = 2
 	var lockWasHeld bool
 	p.Host().SetSleep(func(context.Context, time.Duration) error {
-		l, err := lock.Acquire(context.Background(), p.cfg.LockFile, 20*time.Millisecond, 5*time.Millisecond)
+		pc, pcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer pcancel()
+		l, err := lock.Acquire(pc, p.cfg.LockFile, 20*time.Millisecond, 5*time.Millisecond)
 		if err == nil {
 			l.Release()
 			return nil
+		}
+		if !strings.Contains(err.Error(), "another CreateInstance holds") {
+			t.Errorf("want the lock-timeout error, got %v", err)
 		}
 		lockWasHeld = true
 		return nil
@@ -145,10 +150,14 @@ func TestLockTimeoutRefusesCreateAndStart(t *testing.T) {
 	}
 	defer held.Release()
 	p.cfg.LockTimeout.Duration = 100 * time.Millisecond
-	if _, err := p.CreateInstance(context.Background(), bootstrap("c")); err == nil || !strings.Contains(err.Error(), "provider lock") {
+	// A bounded context: were the lock deadline lost, the test fails by
+	// assertion at 5 s instead of waiting for ever.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := p.CreateInstance(ctx, bootstrap("c")); err == nil || !strings.Contains(err.Error(), "provider lock") {
 		t.Fatalf("create: %v", err)
 	}
-	if err := p.Start(context.Background(), vm); err == nil || !strings.Contains(err.Error(), "provider lock") {
+	if err := p.Start(ctx, vm); err == nil || !strings.Contains(err.Error(), "provider lock") {
 		t.Fatalf("start: %v", err)
 	}
 	if len(m.jobs) != 0 {

@@ -238,7 +238,26 @@ const (
 	binMkdir     = "/bin/mkdir"
 	binTail      = "/usr/bin/tail"
 	binRm        = "/bin/rm"
+	binTee       = "/usr/bin/tee"
+	binSh        = "/bin/sh"
 )
+
+// WrapperScript is what every VM's launchd job runs: $1 label, $2 launchctl,
+// $3 tart, $4 VM name. It runs the VM in the foreground, then removes the
+// job's own label so that launchd does not relaunch a VM that was shut down
+// (or crashed), and returns tart's exit status. Fixed text: no bootstrap
+// field is ever interpolated into it.
+const WrapperScript = `#!/bin/sh
+"$3" run --no-graphics "$4"
+rc=$?
+"$2" remove "$1"
+exit $rc
+`
+
+// WrapperFile is where the job wrapper is stored on the Mac.
+func (h *Host) WrapperFile() string {
+	return strings.TrimRight(h.cfg.LogDir, "/") + "/run-vm.sh"
+}
 
 // Label is the launchd job label of one VM's `tart run`.
 func Label(name string) string { return "garm.tart." + name }
@@ -263,9 +282,18 @@ func (h *Host) StartDetached(ctx context.Context, name string) error {
 	// A leftover job with the same label (a failed earlier start) would make
 	// submit fail; removing an absent label is not an error worth reporting.
 	_, _ = h.remoteBin(ctx, to, nil, "", binLaunchctl, "remove", Label(name))
+	// The job runs a tiny wrapper that removes its own label once `tart run`
+	// has exited. A `launchctl submit` job is otherwise relaunched whenever it
+	// ends after 10 s or more (launchd's unconditional KeepAlive), so a VM
+	// shut down cleanly with `tart stop` would boot again. The wrapper is
+	// written with tee (stdin), so no shell syntax crosses ssh.
+	script := h.WrapperFile()
+	if _, err := h.remoteBin(ctx, to, []byte(WrapperScript), "", binTee, script); err != nil {
+		return fmt.Errorf("writing the job wrapper: %w", redact(err))
+	}
 	log := h.LogFile(name)
 	_, err := h.remoteBin(ctx, to, nil, "", binLaunchctl, "submit",
-		"-l", Label(name), "-o", log, "-e", log, "--", h.cfg.TartPath, "run", "--no-graphics", name)
+		"-l", Label(name), "-o", log, "-e", log, "--", binSh, script, Label(name), binLaunchctl, h.cfg.TartPath, name)
 	if err != nil {
 		return fmt.Errorf("launchctl submit: %w", redact(err))
 	}
@@ -405,10 +433,15 @@ func (h *Host) WaitRunning(ctx context.Context, name string) error {
 // handles SIGINT for a clean shutdown (Tart's Run.swift installs the SIGINT
 // handler; the PR #3 reviewers cite Run.swift:679), so removing the job first
 // killed the VM abruptly and the following `tart stop` failed with "not
-// running". `launchctl submit` keeps a job alive "in the event of failure"
-// (launchctl(1)): if launchd relaunched `tart run` between the stop and this
-// removal, the removal SIGTERMs the new process, and the caller's second stop
-// treats "not running" as success.
+// running".
+//
+// A bare `launchctl submit` job is relaunched even after a clean exit once it
+// has run 10 s (measured by the PR #4 reviewer), which would boot the stopped
+// VM again and have this removal kill it hard. StartDetached therefore runs
+// `tart run` through WrapperScript, which removes the job's own label as soon
+// as `tart run` returns: after a graceful `tart stop` the job is already gone
+// and this function only verifies that. If the stop failed or the wrapper
+// could not remove the label, the removal below (SIGTERM) is the fallback.
 //
 // A remove is checked with `launchctl list <label>`: a command failure there
 // means the label is absent (success); a successful list means the job

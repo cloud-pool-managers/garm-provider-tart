@@ -67,7 +67,7 @@ func (m *fakeMac) Run(_ context.Context, name string, args []string, stdin []byt
 	f := strings.Fields(remote)
 	fail := func(s string) (host.Result, error) { return host.Result{}, &host.ExitError{Code: 1, Stderr: s} }
 	switch f[0] {
-	case "/bin/mkdir", "/bin/rm":
+	case "/bin/mkdir", "/bin/rm", "/usr/bin/tee":
 		return host.Result{}, nil
 	case "/usr/bin/tail":
 		return host.Result{Stdout: []byte(m.runLog)}, nil
@@ -258,7 +258,7 @@ func TestCreateGetListDeleteLifecycle(t *testing.T) {
 	}
 	if m.count("clone ghcr.io/cirruslabs/macos-sequoia-base:latest "+want) != 1 ||
 		m.count("set "+want+" --cpu 4 --memory 16384") != 1 ||
-		m.count("run --no-graphics "+want) != 1 || m.count("exec -i "+want+" /bin/bash -s") != 1 {
+		m.count("/logs/run-vm.sh garm.tart."+want+" /bin/launchctl ") != 1 || m.count("exec -i "+want+" /bin/bash -s") != 1 {
 		t.Fatalf("missing tart commands: %v", m.remotes)
 	}
 	got, err := p.GetInstance(ctx, want)

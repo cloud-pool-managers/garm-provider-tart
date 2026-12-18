@@ -241,8 +241,13 @@ func TestStartDetachedSuffixAndErrors(t *testing.T) {
 	want := []string{
 		"/bin/mkdir -p /Users/tartrunner/.garm-provider-tart/logs",
 		"/bin/launchctl remove garm.tart.vm",
+		"/usr/bin/tee /Users/tartrunner/.garm-provider-tart/logs/run-vm.sh",
 		"/bin/launchctl submit -l garm.tart.vm -o /Users/tartrunner/.garm-provider-tart/logs/vm.log" +
-			" -e /Users/tartrunner/.garm-provider-tart/logs/vm.log -- /opt/homebrew/bin/tart run --no-graphics vm",
+			" -e /Users/tartrunner/.garm-provider-tart/logs/vm.log -- /bin/sh" +
+			" /Users/tartrunner/.garm-provider-tart/logs/run-vm.sh garm.tart.vm /bin/launchctl /opt/homebrew/bin/tart vm",
+	}
+	if string(f.calls[2].stdin) != WrapperScript {
+		t.Fatalf("the wrapper is not written on stdin: %q", f.calls[2].stdin)
 	}
 	if len(f.calls) != len(want) {
 		t.Fatalf("%d calls: %v", len(f.calls), f.calls)
@@ -253,7 +258,7 @@ func TestStartDetachedSuffixAndErrors(t *testing.T) {
 		}
 	}
 	// Each step's failure is reported (a stale label's removal is the exception).
-	for _, failing := range []string{"mkdir", "submit"} {
+	for _, failing := range []string{"mkdir", "/usr/bin/tee", "submit"} {
 		f.fn = func(c call) (Result, error) {
 			if strings.Contains(c.remote(), failing) {
 				return Result{}, errors.New("x")

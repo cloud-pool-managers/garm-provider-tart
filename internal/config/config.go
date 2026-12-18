@@ -166,11 +166,12 @@ const (
 	// a second stop, delete, log removal.
 	BudgetCommandsPerReap = 8
 	// BudgetFixedCommands: list 1, set 1, mkdir 1, leftover-job removal 1,
-	// submit 1, WaitRunning 2 (its deadline is command_timeout and the last
-	// list may start just before it), WaitIP 1, WaitAgent 1 (each poll loop
-	// overshoots its deadline by one command), the log tail of the failing
-	// wait 1, and the failure cleanup 3.
-	BudgetFixedCommands = 13
+	// job wrapper write 1, submit 1, WaitRunning 2 (its deadline is
+	// command_timeout and the last list may start just before it), WaitIP 1,
+	// WaitAgent 1 (each poll loop overshoots its deadline by one command), the
+	// log tail of the failing wait 1, and the failure cleanup, a Delete under a
+	// context of BudgetCommandsPerReap command timeouts.
+	BudgetFixedCommands = 4 + 1 + 1 + 2 + 1 + 1 + 1 + BudgetCommandsPerReap
 )
 
 // Budget is the worst-case wall time of one CreateInstance: every bounded
