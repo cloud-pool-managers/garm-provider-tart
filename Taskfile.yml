@@ -1,0 +1,261 @@
+# Operator recipes that bring a Mac up as a GARM macOS runner host through the
+# Tart provider (the garm:mac:* tasks), and install the provider on the GARM
+# host. `task --list` is the documentation; README, "Operating with Taskfile".
+#
+# Every task only invokes programs (ssh, scp, tart through ssh, go, git,
+# ssh-keygen, ghrunnergroup, garm-cli); logic (rendering files, validating,
+# merging a key line, resolving an image digest) lives in cmd/macctl, which has
+# tests. Nothing runs on its own: you run a task.
+#
+# Site-specific values never live in this repository. They are read from two
+# env files in ~/.config/garm-ci/ :
+#
+#   garm.env   GARM_SSH, GARM_KNOWN_HOSTS, BUILD_DIR      (same as the openstack provider)
+#   mac.env    (see README) for example:
+#     MAC_HOST=mac.lan.example            # LAN name or address of the Mac
+#     MAC_ADMIN=admin-account             # admin login (never used for runners)
+#     MAC_ADMIN_KEY=/home/me/.config/garm-ci/mac-admin_ed25519
+#     MAC_KNOWN_HOSTS=/home/me/.config/garm-ci/mac.known_hosts
+#     MAC_USER=runner-account             # STANDARD account that runs the VMs
+#     MAC_ALLOW_FROM=192.0.2.10           # source address(es) of this workstation, comma separated
+#   (the tunnel account is read from the Mac's existing agent by garm:mac:tunnel:move)
+#
+# A value sent over ssh is parsed twice (local shell, remote login shell), so
+# remote arguments are written {{shellQuote (shellQuote .X)}}.
+#
+# Requires: https://taskfile.dev (v3), go, ssh/scp/ssh-keygen; ghrunnergroup and
+# garm-cli only for the tasks that name them.
+version: "3"
+
+dotenv:
+  - "{{.HOME}}/.config/garm-ci/garm.env"
+  - "{{.HOME}}/.config/garm-ci/mac.env"
+
+vars:
+  VERSION: v0.2.1
+  REPO_URL: https://github.com/cloud-pool-managers/garm-provider-tart
+  # Latest macOS with Xcode preinstalled (Cirrus Labs). Pinned by digest at pull time.
+  IMAGE: ghcr.io/cirruslabs/macos-golden-gate-xcode:latest
+  TART: /opt/homebrew/bin/tart
+  BREW: /opt/homebrew/bin/brew
+  TUNNEL_LABEL: net.garm-ci.tunnel
+  TUNNEL_PORT: "2222"
+  MAC_ADMIN_UID: "501"
+  MAC_USER_UID: "502"
+  WORK: "{{.HOME}}/.config/garm-ci/work/mac"
+  MACCTL: go run ./cmd/macctl
+  # Only the pinned file is trusted; keys only; no agent; nothing interactive.
+  MAC_SSH_OPTS: -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile={{shellQuote (.MAC_KNOWN_HOSTS | default "")}} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes
+  # The runner account uses the admin key by default (authorized once, restricted, by garm:mac:user:authorize-print).
+  MAC_USER_KEY: "{{.MAC_USER_KEY | default .MAC_ADMIN_KEY}}"
+  ADMIN_SSH: "{{.MAC_SSH_OPTS}} -i {{shellQuote (.MAC_ADMIN_KEY | default \"\")}}"
+  USER_SSH: "{{.MAC_SSH_OPTS}} -i {{shellQuote (.MAC_USER_KEY | default \"\")}}"
+  GARM_SSH_OPTS: -o UserKnownHostsFile={{shellQuote (.GARM_KNOWN_HOSTS | default "")}} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPath=~/.ssh/cpm-garm-%C -o ControlPersist=60
+
+tasks:
+  default:
+    desc: List the tasks
+    cmds:
+      - task --list
+
+  develop:test:
+    desc: Run the unit tests of the helper (cmd/macctl)
+    cmds:
+      - go test -race -count=1 ./cmd/...
+
+  # ---------------------------------------------------------------- read only
+  garm:mac:check:
+    desc: "READ ONLY: accounts, macOS version, disk, tunnel agent state, brew/tart versions, local images of both accounts"
+    requires:
+      vars: [MAC_HOST, MAC_ADMIN, MAC_ADMIN_KEY, MAC_KNOWN_HOSTS, MAC_USER]
+    ignore_error: true
+    cmds:
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} sw_vers -productVersion
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} id {{shellQuote (shellQuote .MAC_USER)}}
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} df -h /
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{.BREW}} --version
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{.TART}} --version
+      - echo "tunnel agent under the admin account (state, last exit code):"
+      # The full dump names the tunnel target: it is saved, and only the lifecycle lines are shown.
+      - install -d -m 0700 {{shellQuote .WORK}}
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} launchctl print gui/{{.MAC_ADMIN_UID}}/{{.TUNNEL_LABEL}} > {{shellQuote (print .WORK "/agent-admin.txt")}}
+      - "{{.MACCTL}} agentstate {{shellQuote (print .WORK \"/agent-admin.txt\")}}"
+      - echo "tunnel agent under the runner account:"
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} launchctl print gui/{{.MAC_USER_UID}}/{{.TUNNEL_LABEL}} > {{shellQuote (print .WORK "/agent-user.txt")}}
+      - "{{.MACCTL}} agentstate {{shellQuote (print .WORK \"/agent-user.txt\")}}"
+      - echo "images of the runner account:"
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{.TART}} list
+
+  garm:mac:image:resolve:
+    desc: "READ ONLY: print IMAGE pinned by digest (registry lookup, anonymous)"
+    cmds:
+      - "{{.MACCTL}} resolve {{shellQuote .IMAGE}}"
+
+  # ---------------------------------------------------------------- step 0 (by hand, once)
+  garm:mac:user:authorize-print:
+    desc: "Print what the Mac's runner account must run once, from its own Terminal, to let this workstation in (the admin cannot write another account's home)"
+    requires:
+      vars: [MAC_ADMIN_KEY, MAC_ALLOW_FROM]
+    cmds:
+      - echo "Log in as the runner account on the Mac, open Terminal and run:"
+      - echo "  mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && cat >> ~/.ssh/authorized_keys"
+      - echo "then paste this line, press Return, then Control-D:"
+      - "{{.MACCTL}} authline --pubkey {{shellQuote (print .MAC_ADMIN_KEY \".pub\")}} --from {{shellQuote .MAC_ALLOW_FROM}}"
+
+  # ---------------------------------------------------------------- step 1
+  garm:mac:tunnel:move:
+    desc: "Step 1: move the reverse-tunnel LaunchAgent from the admin account to the runner account (copies the tunnel key and pin, renders the plist, boots the old one out, boots the new one in)"
+    requires:
+      vars: [MAC_HOST, MAC_ADMIN, MAC_ADMIN_KEY, MAC_KNOWN_HOSTS, MAC_USER]
+    vars:
+      # The tunnel account@host is read from the agent being moved (argument 21 of
+      # its ProgramArguments), so it never has to be written down or echoed here.
+      TUNNEL_TARGET:
+        sh: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} plutil -extract ProgramArguments.21 raw -o - Library/LaunchAgents/{{.TUNNEL_LABEL}}.plist
+    cmds:
+      - install -d -m 0700 {{shellQuote (print .WORK "/tunnel")}}
+      - scp {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST ":.garm-tunnel/id_ed25519")}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST ":.garm-tunnel/known_hosts")}} {{shellQuote (print .WORK "/tunnel/")}}
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} mkdir -p -m 0700 .garm-tunnel
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} mkdir -p Library/LaunchAgents
+      - scp {{.USER_SSH}} {{shellQuote (print .WORK "/tunnel/id_ed25519")}} {{shellQuote (print .WORK "/tunnel/known_hosts")}} {{shellQuote (print .MAC_USER "@" .MAC_HOST ":.garm-tunnel/")}}
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} chmod 600 .garm-tunnel/id_ed25519
+      - silent: true
+        cmd: "{{.MACCTL}} plist --label {{shellQuote .TUNNEL_LABEL}} --key {{shellQuote (print \"/Users/\" .MAC_USER \"/.garm-tunnel/id_ed25519\")}} --known-hosts {{shellQuote (print \"/Users/\" .MAC_USER \"/.garm-tunnel/known_hosts\")}} --log {{shellQuote (print \"/Users/\" .MAC_USER \"/.garm-tunnel/tunnel.log\")}} --target {{shellQuote .TUNNEL_TARGET}} --port {{.TUNNEL_PORT}} > {{shellQuote (print .WORK \"/tunnel/\" .TUNNEL_LABEL \".plist\")}}"
+      - scp {{.USER_SSH}} {{shellQuote (print .WORK "/tunnel/" .TUNNEL_LABEL ".plist")}} {{shellQuote (print .MAC_USER "@" .MAC_HOST ":Library/LaunchAgents/" .TUNNEL_LABEL ".plist")}}
+      - echo "booting the old agent out of the admin account (ignore 'No such process' if it is gone)"
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} launchctl bootout gui/{{.MAC_ADMIN_UID}}/{{.TUNNEL_LABEL}}
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} mv Library/LaunchAgents/{{.TUNNEL_LABEL}}.plist .garm-tunnel/{{.TUNNEL_LABEL}}.plist.disabled
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} launchctl bootstrap gui/{{.MAC_USER_UID}} {{shellQuote (shellQuote (print "/Users/" .MAC_USER "/Library/LaunchAgents/" .TUNNEL_LABEL ".plist"))}}
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} launchctl print gui/{{.MAC_USER_UID}}/{{.TUNNEL_LABEL}} > {{shellQuote (print .WORK "/agent-user.txt")}}
+      - "{{.MACCTL}} agentstate {{shellQuote (print .WORK \"/agent-user.txt\")}}"
+
+  # ---------------------------------------------------------------- step 2
+  garm:mac:provider-key:fetch:
+    desc: "READ ONLY on the GARM host: copy the provider's PUBLIC key (/etc/garm/tart/id_ed25519.pub) into the work dir; the key pair is created by garm:mac:provider:install (step 6)"
+    requires:
+      vars: [GARM_SSH, GARM_KNOWN_HOSTS]
+    cmds:
+      - install -d -m 0700 {{shellQuote .WORK}}
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo cat /etc/garm/tart/id_ed25519.pub > {{shellQuote (print .WORK "/provider.pub")}}
+
+  garm:mac:provider-key:authorize:
+    desc: "Step 2: authorize the provider key in the runner account (from=loopback only, restrict), keeping the lines already there"
+    requires:
+      vars: [MAC_HOST, MAC_ADMIN_KEY, MAC_KNOWN_HOSTS, MAC_USER]
+    cmds:
+      - install -d -m 0700 {{shellQuote (print .WORK "/auth")}}
+      - scp {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST ":.ssh/authorized_keys")}} {{shellQuote (print .WORK "/auth/authorized_keys")}}
+      - "{{.MACCTL}} authline --pubkey {{shellQuote (print .WORK \"/provider.pub\")}} --from 127.0.0.1,::1 --merge {{shellQuote (print .WORK \"/auth/authorized_keys\")}}"
+      - scp {{.USER_SSH}} {{shellQuote (print .WORK "/auth/authorized_keys")}} {{shellQuote (print .MAC_USER "@" .MAC_HOST ":.ssh/authorized_keys")}}
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} chmod 600 .ssh/authorized_keys
+
+  # ---------------------------------------------------------------- step 3
+  garm:mac:hostkey:pin:
+    desc: "Step 3: write the Mac's host key as [127.0.0.1]:PORT in the provider's known_hosts on the GARM host (taken from the Mac itself over the pinned LAN ssh, fingerprints printed for comparison)"
+    requires:
+      vars: [MAC_HOST, MAC_ADMIN, MAC_ADMIN_KEY, MAC_KNOWN_HOSTS, GARM_SSH, GARM_KNOWN_HOSTS]
+    cmds:
+      - install -d -m 0700 {{shellQuote .WORK}}
+      - scp {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST ":/etc/ssh/ssh_host_ed25519_key.pub")}} {{shellQuote (print .WORK "/mac_host.pub")}}
+      - ssh-keygen -lf {{shellQuote (print .WORK "/mac_host.pub")}}
+      - ssh-keygen -lf {{shellQuote .MAC_KNOWN_HOSTS}}
+      - "{{.MACCTL}} hostline --port {{.TUNNEL_PORT}} --pubkey {{shellQuote (print .WORK \"/mac_host.pub\")}} > {{shellQuote (print .WORK \"/known_hosts.line\")}}"
+      - scp {{.GARM_SSH_OPTS}} {{shellQuote (print .WORK "/known_hosts.line")}} {{shellQuote (print .GARM_SSH ":garm-provider-tart.known_hosts")}}
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo install -d -m 0750 -o garm /etc/garm/tart
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo install -o garm -m 0644 garm-provider-tart.known_hosts /etc/garm/tart/known_hosts
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} rm -f garm-provider-tart.known_hosts
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} ssh-keygen -lf /etc/garm/tart/known_hosts
+
+  garm:mac:tunnel:verify:
+    desc: "READ ONLY: from the GARM host, as the provider would, run `true` on the Mac through the tunnel with the pinned key (needs steps 1, 2, 3, 6)"
+    requires:
+      vars: [GARM_SSH, GARM_KNOWN_HOSTS, MAC_USER]
+    cmds:
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo -u garm ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/garm/tart/known_hosts -i /etc/garm/tart/id_ed25519 -p {{.TUNNEL_PORT}} {{shellQuote (shellQuote (print .MAC_USER "@127.0.0.1"))}} true
+
+  # ---------------------------------------------------------------- step 4
+  garm:mac:brew:upgrade:
+    desc: "Step 4: update Homebrew and upgrade tart only (other formulae on the Mac are left alone)"
+    requires:
+      vars: [MAC_HOST, MAC_ADMIN, MAC_ADMIN_KEY, MAC_KNOWN_HOSTS]
+    cmds:
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{.BREW}} update
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{.BREW}} upgrade cirruslabs/cli/tart
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{.TART}} --version
+
+  # ---------------------------------------------------------------- step 5
+  garm:mac:image:pull:
+    desc: "Step 5: pull IMAGE pinned by its digest into the runner account's store (tart store is per account; the image is large, the call can take a long time)"
+    requires:
+      vars: [MAC_HOST, MAC_ADMIN_KEY, MAC_KNOWN_HOSTS, MAC_USER]
+    vars:
+      IMAGE_PINNED:
+        sh: "{{.MACCTL}} resolve {{shellQuote .IMAGE}}"
+    cmds:
+      - echo "pulling {{.IMAGE_PINNED}}"
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{.TART}} pull {{shellQuote (shellQuote .IMAGE_PINNED)}}
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{.TART}} list
+
+  # ---------------------------------------------------------------- step 6 (prepared)
+  provider:build:
+    desc: "Build the release tag VERSION for the GARM host (linux/amd64, static) into BUILD_DIR"
+    requires:
+      vars: [BUILD_DIR]
+    cmds:
+      - git clone --quiet --depth 1 --branch {{shellQuote .VERSION}} {{shellQuote .REPO_URL}} {{shellQuote (print .BUILD_DIR "/src/garm-provider-tart-" .VERSION)}}
+      - cmd: go build -trimpath -o {{shellQuote (print .BUILD_DIR "/garm-provider-tart-" .VERSION)}} .
+        dir: "{{.BUILD_DIR}}/src/garm-provider-tart-{{.VERSION}}"
+      - go version -m {{shellQuote (print .BUILD_DIR "/garm-provider-tart-" .VERSION)}}
+    env:
+      CGO_ENABLED: "0"
+      GOOS: linux
+      GOARCH: amd64
+    status:
+      - test -f {{shellQuote (print .BUILD_DIR "/garm-provider-tart-" .VERSION)}}
+
+  garm:mac:provider:install:
+    desc: "Step 6 (NOT part of the Mac bring-up run): install the built provider, create its key pair if absent, write provider.toml; does not touch /etc/garm/config.toml and does not restart GARM"
+    requires:
+      vars: [BUILD_DIR, GARM_SSH, GARM_KNOWN_HOSTS, MAC_USER]
+    deps: [provider:build]
+    vars:
+      IMAGE_PINNED:
+        sh: "{{.MACCTL}} resolve {{shellQuote .IMAGE}}"
+    cmds:
+      - scp {{.GARM_SSH_OPTS}} {{shellQuote (print .BUILD_DIR "/garm-provider-tart-" .VERSION)}} {{shellQuote (print .GARM_SSH ":garm-provider-tart-" .VERSION)}}
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo install -o root -g root -m 0755 {{shellQuote (shellQuote (print "garm-provider-tart-" .VERSION))}} /opt/garm/providers.d/garm-provider-tart
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} rm -f {{shellQuote (shellQuote (print "garm-provider-tart-" .VERSION))}}
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo install -d -m 0750 -o garm /etc/garm/tart
+      - cmd: ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo -u garm ssh-keygen -t ed25519 -N '""' -C garm-provider-tart -f /etc/garm/tart/id_ed25519
+        # only when absent: ssh-keygen itself refuses to overwrite non-interactively
+        ignore_error: true
+      - "{{.MACCTL}} config --user {{shellQuote .MAC_USER}} --image {{shellQuote .IMAGE_PINNED}} --port {{.TUNNEL_PORT}} > {{shellQuote (print .WORK \"/provider.toml\")}}"
+      - scp {{.GARM_SSH_OPTS}} {{shellQuote (print .WORK "/provider.toml")}} {{shellQuote (print .GARM_SSH ":garm-provider-tart.toml")}}
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo install -o garm -m 0640 garm-provider-tart.toml /etc/garm/tart/provider.toml
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} rm -f garm-provider-tart.toml
+
+  # ---------------------------------------------------------------- runner groups and pool (prepared)
+  garm:mac:rungroup:plan:
+    desc: "Show what a dedicated runner group would do for ORG (dry run, reads only): ORG=go-zpkg REPOS=a,b"
+    requires:
+      vars: [ORG, REPOS]
+    cmds:
+      - ghrunnergroup {{shellQuote .ORG}} ensure garm-mac --repos {{shellQuote .REPOS}} --dry-run
+
+  garm:mac:rungroup:ensure:
+    desc: "WRITES a GitHub org setting: create the runner group garm-mac for ORG restricted to REPOS (public repositories disallowed); never removes a repository"
+    requires:
+      vars: [ORG, REPOS]
+    prompt: "Create or extend the runner group garm-mac in {{.ORG}}?"
+    cmds:
+      - ghrunnergroup {{shellQuote .ORG}} ensure garm-mac --repos {{shellQuote .REPOS}}
+
+  garm:mac:pool:add:
+    desc: "Step 7 (NOT part of the Mac bring-up run): add a macOS pool for ORG_ID on the GARM host, max 2 runners (Apple's licence), idle 0"
+    requires:
+      vars: [GARM_SSH, GARM_KNOWN_HOSTS, ORG_ID]
+    vars:
+      IMAGE_PINNED:
+        sh: "{{.MACCTL}} resolve {{shellQuote .IMAGE}}"
+    cmds:
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} garm-cli pool add --org {{shellQuote (shellQuote .ORG_ID)}} --provider-name tart --image {{shellQuote (shellQuote .IMAGE_PINNED)}} --flavor default --os-type darwin --os-arch arm64 --tags macos,tart --min-idle-runners 0 --max-runners 2 --enabled

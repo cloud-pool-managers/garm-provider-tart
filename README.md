@@ -259,6 +259,31 @@ request workflows on it without approval.
 - Parsers (provider config, extra specs, validators, script rendering) are
   fuzzed; the corpus is committed under `testdata/fuzz`. CI runs `govulncheck`.
 
+## Operating with Taskfile
+
+`Taskfile.yml` turns the Mac bring-up into documented tasks (`task --list`);
+nothing is done by hand over ssh. Tasks only invoke programs; everything that
+renders, validates or merges is in `cmd/macctl` (tested). Site values live in
+`~/.config/garm-ci/mac.env` (`MAC_HOST`, `MAC_ADMIN`, `MAC_ADMIN_KEY`,
+`MAC_KNOWN_HOSTS`, `MAC_USER`, `MAC_ALLOW_FROM`; see the header of the Taskfile)
+and `garm.env` (`GARM_SSH`, `GARM_KNOWN_HOSTS`, `BUILD_DIR`), never in the repo.
+
+| Step | Task |
+|------|------|
+| inspect, read only | `garm:mac:check`, `garm:mac:image:resolve` |
+| 0 once, by the runner account itself | `garm:mac:user:authorize-print` prints the line to add to its `authorized_keys` (an admin cannot write another account's home without sudo) |
+| 1 tunnel LaunchAgent to the runner account | `garm:mac:tunnel:move` |
+| 2 authorize the provider key (`from="127.0.0.1,::1",restrict`) | `garm:mac:provider-key:fetch`, `garm:mac:provider-key:authorize` |
+| 3 pin the Mac host key as `[127.0.0.1]:2222` | `garm:mac:hostkey:pin` |
+| 4 Homebrew and tart | `garm:mac:brew:upgrade` |
+| 5 pull the base image **by digest** | `garm:mac:image:pull` (default `IMAGE`: latest macOS with Xcode from Cirrus Labs; the digest is resolved from the registry at pull time) |
+| 6 install the provider on the GARM host | `garm:mac:provider:install` (does not edit `config.toml`, does not restart GARM) |
+| runner groups | `garm:mac:rungroup:plan` (dry run), `garm:mac:rungroup:ensure` (writes an org setting; uses `ghrunnergroup`) |
+| 7 pool | `garm:mac:pool:add` |
+
+The tart image store is per account, so the image is pulled as the runner
+account, the one the provider connects as.
+
 ## Development
 
 ```sh
