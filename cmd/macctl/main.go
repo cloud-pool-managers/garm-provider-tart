@@ -10,6 +10,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -141,14 +142,14 @@ func MergeLine(path, line string) (added bool, err error) {
 		return false, err
 	}
 	want := strings.TrimSuffix(line, "\n")
-	blob := lastKeyBlob(want)
+	blob := keyID(want)
 	for _, l := range strings.Split(string(cur), "\n") {
 		if l == want {
 			return false, nil
 		}
 		// The same key under other options (for instance no from=/restrict) would
 		// stay valid beside the restricted line: refuse instead of adding.
-		if blob != "" && lastKeyBlob(l) == blob {
+		if blob != "" && keyID(l) == blob {
 			return false, fmt.Errorf("%s already lists this key with different options; remove that line first", path)
 		}
 	}
@@ -181,59 +182,81 @@ func MergeLine(path, line string) (added bool, err error) {
 	return true, nil
 }
 
-// splitFields splits an authorized_keys line on unquoted blanks (sshd(8),
-// AUTHORIZED_KEYS FILE FORMAT: a double-quoted option value may hold spaces;
-// a backslash escapes a quote inside it).
-func splitFields(l string) []string {
-	var out []string
-	var cur strings.Builder
-	inQ, esc, have := false, false, false
-	for _, r := range l {
-		switch {
-		case esc:
-			esc = false
-			cur.WriteRune(r)
-		case inQ && r == '\\':
-			esc = true
-			cur.WriteRune(r)
-		case r == '"':
-			inQ = !inQ
-			have = true
-			cur.WriteRune(r)
-		case !inQ && (r == ' ' || r == '\t'):
-			if have {
-				out = append(out, cur.String())
-				cur.Reset()
-				have = false
-			}
-		default:
-			have = true
-			cur.WriteRune(r)
+// advancePastOptions is a literal port of OpenSSH's
+// sshkey_advance_past_options (sshkey.c): it skips the options field of an
+// authorized_keys line and the blanks after it. A backslash only protects an
+// immediately following double quote (inside or outside quotes), a quote
+// toggles quoting, and only an unquoted space or tab ends the field. A line that
+// ends inside a quote has no rest, so no key follows.
+func advancePastOptions(s string) (rest string) {
+	quoted := false
+	i := 0
+	for ; i < len(s) && (quoted || (s[i] != ' ' && s[i] != '\t')); i++ {
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == '"' {
+			i++ // skip both
+		} else if s[i] == '"' {
+			quoted = !quoted
 		}
 	}
-	if have {
-		out = append(out, cur.String())
+	// an unterminated quote ran i to len(s): the rest is empty
+	return strings.TrimLeft(s[i:], " \t")
+}
+
+// nextToken returns the text up to the first space or tab, and the rest.
+func nextToken(s string) (tok, rest string) {
+	i := strings.IndexAny(s, " \t")
+	if i < 0 {
+		return s, ""
 	}
-	return out
+	return s[:i], strings.TrimLeft(s[i:], " \t")
+}
+
+// isKeyType reports whether a token is a public key algorithm name.
+func isKeyType(t string) bool {
+	return strings.HasPrefix(t, "ssh-") || strings.HasPrefix(t, "ecdsa-") || strings.HasPrefix(t, "sk-")
 }
 
 // lastKeyBlob returns the base64 blob of the ssh-ed25519 key of an
 // authorized_keys line, or "" when the line holds none. The line is
-// [options] keytype blob [comment]: options are parsed (quote aware) and
-// skipped, so text inside a quoted option or the comment never counts as a key.
+// [options] keytype blob [comment]; like sshd, a leading key type means no
+// options, otherwise the options are skipped as OpenSSH does, so text inside a
+// quoted option or the comment never counts as a key. A trailing CR is dropped
+// and whitespace other than space and tab inside the blob is ignored, as the
+// base64 decoder of OpenSSH does.
 func lastKeyBlob(l string) string {
-	f := splitFields(l)
-	if len(f) > 0 && f[0] != "ssh-ed25519" && strings.HasPrefix(f[0], "#") {
+	s := strings.TrimLeft(strings.TrimSuffix(l, "\r"), " \t")
+	if s == "" || s[0] == '#' {
 		return ""
 	}
-	i := 0
-	if len(f) > 0 && f[0] != "ssh-ed25519" && !strings.HasPrefix(f[0], "ssh-") && !strings.HasPrefix(f[0], "ecdsa-") && !strings.HasPrefix(f[0], "sk-") {
-		i = 1 // the first field is the options field
+	typ, rest := nextToken(s)
+	if !isKeyType(typ) {
+		typ, rest = nextToken(advancePastOptions(s))
 	}
-	if i+1 < len(f) && f[i] == "ssh-ed25519" {
-		return f[i+1]
+	if typ != "ssh-ed25519" {
+		return ""
 	}
-	return ""
+	blob, _ := nextToken(rest)
+	// byte-wise: a rune-wise map would rewrite invalid UTF-8 as U+FFFD
+	out := make([]byte, 0, len(blob))
+	for i := 0; i < len(blob); i++ {
+		if c := blob[i]; c != '\r' && c != '\n' && c != '\v' && c != '\f' {
+			out = append(out, c)
+		}
+	}
+	return string(out)
+}
+
+// keyID is the identity of the key of a line: the decoded blob bytes, so two
+// spellings of one key (padding, embedded blanks) compare equal.
+func keyID(l string) string {
+	b := lastKeyBlob(l) // "" decodes to ""
+	if d, err := base64.StdEncoding.DecodeString(b); err == nil {
+		return string(d)
+	}
+	if d, err := base64.RawStdEncoding.DecodeString(b); err == nil {
+		return string(d)
+	}
+	return b
 }
 
 // httpsOnly refuses a redirect to anything but https, so the digest header
@@ -309,10 +332,12 @@ log_dir = "/Users/%s/.garm-provider-tart/logs"
 // parseBearerChallenge reads a `Bearer realm="...",service="...",scope="..."`
 // WWW-Authenticate value (RFC 6750 / Docker token authentication).
 func parseBearerChallenge(h string) (realm, service, scope string, ok bool) {
-	rest, found := strings.CutPrefix(strings.TrimSpace(h), "Bearer ")
-	if !found {
+	h = strings.TrimSpace(h)
+	// the auth scheme is case-insensitive (RFC 9110 11.1)
+	if len(h) < 7 || !strings.EqualFold(h[:7], "Bearer ") {
 		return "", "", "", false
 	}
+	rest := h[7:]
 	for _, p := range splitParams(rest) {
 		k, v, has := strings.Cut(p, "=")
 		if !has {
@@ -377,7 +402,7 @@ func Resolve(ctx context.Context, c *http.Client, scheme, ref string) (string, e
 	if tag == "" {
 		tag = "latest"
 	}
-	get := func(method, u string, hdr map[string]string) (*http.Response, error) {
+	do := func(cl *http.Client, method, u string, hdr map[string]string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, method, u, nil)
 		if err != nil {
 			return nil, err
@@ -385,8 +410,16 @@ func Resolve(ctx context.Context, c *http.Client, scheme, ref string) (string, e
 		for k, v := range hdr {
 			req.Header.Set(k, v)
 		}
-		return c.Do(req)
+		return cl.Do(req)
 	}
+	get := func(method, u string, hdr map[string]string) (*http.Response, error) {
+		return do(c, method, u, hdr)
+	}
+	// The token endpoint is named by the registry's answer: a redirect from it
+	// is not followed (it surfaces as "token: HTTP 3xx") so the realm cannot
+	// bounce the request to a host the registry never named.
+	noRedirect := *c
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	manifest := scheme + "://" + host + "/v2/" + repo + "/manifests/" + tag
 	hdr := map[string]string{
 		"Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, " +
@@ -401,7 +434,13 @@ func Resolve(ctx context.Context, c *http.Client, scheme, ref string) (string, e
 	}
 	mr.Body.Close()
 	if mr.StatusCode == http.StatusUnauthorized {
-		realm, service, scope, ok := parseBearerChallenge(mr.Header.Get("Www-Authenticate"))
+		var realm, service, scope string
+		ok := false
+		for _, h := range mr.Header.Values("Www-Authenticate") {
+			if realm, service, scope, ok = parseBearerChallenge(h); ok {
+				break
+			}
+		}
 		if !ok {
 			return "", errors.New("token: no Bearer challenge from the registry")
 		}
@@ -412,7 +451,7 @@ func Resolve(ctx context.Context, c *http.Client, scheme, ref string) (string, e
 		if err != nil {
 			return "", err
 		}
-		tr, err := get("GET", tu, nil)
+		tr, err := do(&noRedirect, "GET", tu, nil)
 		if err != nil {
 			return "", err
 		}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -375,6 +376,88 @@ func TestParseBearerChallenge(t *testing.T) {
 	}
 }
 
+func TestBearerSchemeCaseAndSeveralChallenges(t *testing.T) {
+	if r, _, _, ok := parseBearerChallenge(`bearer realm="https://a/t"`); !ok || r != "https://a/t" {
+		t.Fatalf("lower-case scheme refused: %q %v", r, ok)
+	}
+	digest := "sha256:" + strings.Repeat("ab", 32)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			w.Write([]byte(`{"token":"t"}`))
+		case r.Header.Get("Authorization") == "":
+			w.Header().Add("Www-Authenticate", `Basic realm="x"`)
+			w.Header().Add("Www-Authenticate", `Bearer realm="`+srv.URL+`/token"`)
+			w.WriteHeader(401)
+		default:
+			w.Header().Set("Docker-Content-Digest", digest)
+		}
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	if got, err := Resolve(context.Background(), srv.Client(), "http", host+"/o/i:v"); err != nil || got != host+"/o/i@"+digest {
+		t.Fatalf("%q %v", got, err)
+	}
+}
+
+func TestTokenRedirectNotFollowed(t *testing.T) {
+	hit := false
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = true
+		w.Write([]byte(`{"token":"t"}`))
+	}))
+	defer other.Close()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			http.Redirect(w, r, other.URL+"/steal", http.StatusFound)
+		default:
+			w.Header().Set("Www-Authenticate", `Bearer realm="`+srv.URL+`/token"`)
+			w.WriteHeader(401)
+		}
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	_, err := Resolve(context.Background(), srv.Client(), "http", host+"/o/i:v")
+	wantErr(t, err, "token: HTTP 302")
+	if hit {
+		t.Fatal("the token request followed a redirect")
+	}
+}
+
+// keyID decodes padded base64, then unpadded, and falls back to the text.
+func TestKeyIDDecodeFallbacks(t *testing.T) {
+	for line, want := range map[string]string{
+		"ssh-ed25519 QUJDRA==": "ABCD", // padded: the first decoder
+		"ssh-ed25519 QUJDRA":   "ABCD", // unpadded: the second decoder
+		"ssh-ed25519 !!!":      "!!!",  // neither: the text itself
+		"ssh-rsa QUJDRA==":     "",     // not an ed25519 key
+	} {
+		if got := keyID(line); got != want {
+			t.Errorf("keyID(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
+
+func TestMergeKeyEquivalences(t *testing.T) {
+	// each existing line holds the same key as AAAA under another spelling
+	for _, existing := range []string{
+		"ssh-ed25519 AAAA\r",
+		"ssh-ed25519 AA\vAA",
+		`a\"b ssh-ed25519 AAAA`,
+		"ssh-ed25519 AAAA\t\tcomment",
+	} {
+		p := t.TempDir() + "/ak"
+		if err := os.WriteFile(p, []byte(existing+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := MergeLine(p, "from=\"::1\",restrict ssh-ed25519 AAAA\n")
+		wantErr(t, err, "different options")
+	}
+}
+
 func TestMergeLineTempNameNotReused(t *testing.T) {
 	dir := t.TempDir()
 	p := dir + "/ak"
@@ -421,6 +504,18 @@ func TestLastKeyBlobParsesOptions(t *testing.T) {
 		`command="x ssh-ed25519 ZZZZ"`:                              "",
 		`# ssh-ed25519 AAAA`:                                        "",
 		"\tssh-ed25519\t AAAA":                                      "AAAA",
+		// shape 1: CRLF line ending, no comment
+		"ssh-ed25519 AAAA\r": "AAAA",
+		// shape 2: OpenSSH protects a quote after ANY backslash, so the second
+		// backslash here shields the closing quote: the options never end, and
+		// sshd reads no key (a parser letting \\ escape a backslash saw AAAA)
+		`command="a\\" ssh-ed25519 AAAA`: "",
+		// ... and a backslash-quote outside quotes does not open a quote
+		`a\"b ssh-ed25519 AAAA`: "AAAA",
+		// shape 3: whitespace other than blank/tab inside the blob is ignored
+		"ssh-ed25519 AA\vAA": "AAAA",
+		// an unterminated quote hides everything
+		`command="x ssh-ed25519 AAAA`: "",
 	} {
 		if got := lastKeyBlob(line); got != want {
 			t.Errorf("%q: got %q want %q", line, got, want)
@@ -535,6 +630,8 @@ func FuzzHostLine(f *testing.F) {
 	})
 }
 
+// FuzzRenderPlist also acts as a tripwire: the exact option count below must be
+// raised on purpose whenever the template gains or loses an -o option.
 func FuzzRenderPlist(f *testing.F) {
 	f.Add("net.x.t", "/k", "/h", "u@h.example", "/l", 2222)
 	f.Add("a", "/k&<", "/h", "u@h -o ProxyCommand=x", "/l", 80)
@@ -607,8 +704,95 @@ func FuzzResolveDigest(f *testing.F) {
 		defer srv.Close()
 		host := strings.TrimPrefix(srv.URL, "http://")
 		got, err := Resolve(context.Background(), srv.Client(), "http", host+"/o/i:v")
-		if err == nil && got != host+"/o/i@"+d {
-			t.Fatalf("pinned %q for header %q", got, d)
+		if err == nil {
+			if !regexp.MustCompile(`^sha256:[0-9a-f]{64}$`).MatchString(d) {
+				t.Fatalf("pinned %q for malformed header %q", got, d)
+			}
+			if got != host+"/o/i@"+d {
+				t.Fatalf("pinned %q for header %q", got, d)
+			}
+		}
+	})
+}
+
+// FuzzResolveToken feeds arbitrary bytes as the token endpoint's answer: Resolve
+// pins only after a 200 answer, and never panics.
+func FuzzResolveToken(f *testing.F) {
+	f.Add(`{"token":"t"}`, 200)
+	f.Add(`{"access_token":"a"}`, 200)
+	f.Add(`{"token":""}`, 200)
+	f.Add(`[`, 200)
+	f.Add(``, 302)
+	f.Fuzz(func(t *testing.T, body string, status int) {
+		if status < 200 || status > 599 || status == 204 || status == 304 {
+			t.Skip()
+		}
+		digest := "sha256:" + strings.Repeat("ab", 32)
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/token":
+				w.WriteHeader(status)
+				w.Write([]byte(body))
+			case r.Header.Get("Authorization") == "":
+				w.Header().Set("Www-Authenticate", `Bearer realm="`+srv.URL+`/token"`)
+				w.WriteHeader(401)
+			default:
+				w.Header().Set("Docker-Content-Digest", digest)
+			}
+		}))
+		defer srv.Close()
+		host := strings.TrimPrefix(srv.URL, "http://")
+		got, err := Resolve(context.Background(), srv.Client(), "http", host+"/o/i:v")
+		if err == nil && (status != 200 || got != host+"/o/i@"+digest) {
+			t.Fatalf("pinned %q after token answer %d %q", got, status, body)
+		}
+	})
+}
+
+// FuzzReRef drives the image reference parser: whatever it accepts has a host,
+// a repository and a tag free of anything that could alter the request URL.
+func FuzzReRef(f *testing.F) {
+	f.Add("ghcr.io/o/i:v1")
+	f.Add("localhost:5000/a/b")
+	f.Add("docker.io/library/x:y")
+	f.Add("h/a b")
+	f.Add("h/../x?y#z")
+	f.Fuzz(func(t *testing.T, ref string) {
+		m := reRef.FindStringSubmatch(ref)
+		if m == nil {
+			return
+		}
+		for _, p := range m[1:] {
+			if strings.ContainsAny(p, " \t\r\n?#@\\\"'<>%") {
+				t.Fatalf("part %q of %q can alter the URL", p, ref)
+			}
+		}
+		if m[1] == "" || m[2] == "" {
+			t.Fatalf("empty host or repo in %q", ref)
+		}
+	})
+}
+
+// FuzzLastKeyBlob builds <name>="<value>" options (a quote inside the value is
+// written \", as sshd(8) allows), then ssh-ed25519 <blob>: the blob must come
+// back whatever text the value holds, including blanks and a key line.
+func FuzzLastKeyBlob(f *testing.F) {
+	f.Add("command", `echo ssh-ed25519 ZZZZ`, "AAAAC3NzaC1lZDI1NTE5AAAAIA")
+	f.Add("from", `a " b`, "AAAA")
+	f.Add("x", "", "AAAA")
+	f.Fuzz(func(t *testing.T, name, value, blob string) {
+		if name == "" || strings.ContainsAny(name+blob, " \t\r\n\v\f\x00\"\\#=") || blob == "" ||
+			strings.ContainsAny(value, "\r\n\x00\\") || isKeyType(name) {
+			t.Skip()
+		}
+		opts := name + `="` + strings.ReplaceAll(value, `"`, `\"`) + `"`
+		line := opts + " ssh-ed25519 " + blob + " ssh-ed25519 ZZZZ"
+		if got := lastKeyBlob(line); got != blob {
+			t.Fatalf("%q: got %q want %q", line, got, blob)
+		}
+		if got := lastKeyBlob(line + "\r"); got != blob {
+			t.Fatalf("CRLF %q: got %q want %q", line, got, blob)
 		}
 	})
 }
