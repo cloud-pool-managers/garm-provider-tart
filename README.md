@@ -272,7 +272,7 @@ and `garm.env` (`GARM_SSH`, `GARM_KNOWN_HOSTS`, `BUILD_DIR`), never in the repo.
 |------|------|
 | inspect, read only | `garm:mac:check`, `garm:mac:image:resolve` |
 | 0 once, by the runner account itself | `garm:mac:user:authorize-print` prints the line to add to its `authorized_keys` (an admin cannot write another account's home without sudo) |
-| 1 tunnel LaunchAgent to the runner account | `garm:mac:tunnel:move` |
+| 1 tunnel LaunchAgent to the runner account | `garm:mac:tunnel:move` (account UIDs are read from the Mac; both accounts need a console session), then, once `garm:mac:tunnel:verify` passes, `garm:mac:tunnel:purge-admin-copy` deletes the admin account's copy of the tunnel key |
 | 2 authorize the provider key (`from="127.0.0.1,::1",restrict`) | `garm:mac:provider-key:fetch`, `garm:mac:provider-key:authorize` |
 | 3 pin the Mac host key as `[127.0.0.1]:2222` | `garm:mac:hostkey:pin` |
 | 4 Homebrew and tart | `garm:mac:brew:upgrade` |
@@ -289,7 +289,12 @@ account, the one the provider connects as.
 ```sh
 go test -race ./...
 go test ./provider -run '^$' -fuzz '^FuzzRenderBootstrap$' -fuzztime 30s
+go test ./cmd/macctl -run '^$' -fuzz '^FuzzAuthLine$' -fuzztime 30s   # also FuzzHostLine, FuzzRenderPlist, FuzzAgentState, FuzzParseBearerChallenge, FuzzResolveDigest
 ```
+
+`macctl resolve` works with any registry that uses Docker token authentication
+(`WWW-Authenticate: Bearer realm=...`): ghcr.io, Quay, and others. It does not
+translate Docker Hub short names (`docker.io` is not the API host).
 
 Tests drive the provider through an exec seam (`host.Runner`) that fakes `ssh`
 and `tart`: every command, the 2-VM cap, a VM that never gets an IP,

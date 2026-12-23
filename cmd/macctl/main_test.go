@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -114,16 +115,33 @@ func TestResolve(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/token":
-			w.Write([]byte(`{"token":"t"}`))
-		case r.URL.Path == "/v2/o/img/manifests/v1" && r.Header.Get("Authorization") == "Bearer t" && r.Method == "HEAD":
+		case r.URL.Path == "/auth/tok":
+			// a realm that is not /token, with a service and a scope
+			if r.URL.Query().Get("service") != "reg" || r.URL.Query().Get("scope") != "repository:o/img:pull" {
+				http.Error(w, "bad query "+r.URL.RawQuery, 400)
+				return
+			}
+			w.Write([]byte(`{"access_token":"t"}`))
+		case r.URL.Path == "/v2/o/img/manifests/v1" && r.Method == "HEAD" && r.Header.Get("Authorization") == "Bearer t":
 			w.Header().Set("Docker-Content-Digest", digest)
+		case r.URL.Path == "/v2/o/img/manifests/v1" && r.Method == "HEAD":
+			w.Header().Set("Www-Authenticate", `Bearer realm="`+srv.URL+`/auth/tok",service="reg",scope="repository:o/img:pull"`)
+			w.WriteHeader(401)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 	host := strings.TrimPrefix(srv.URL, "http://")
+	// a registry that needs no token is answered directly
+	open := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Docker-Content-Digest", digest)
+	}))
+	defer open.Close()
+	oh := strings.TrimPrefix(open.URL, "http://")
+	if got, err := Resolve(context.Background(), open.Client(), "http", oh+"/o/img:v1"); err != nil || got != oh+"/o/img@"+digest {
+		t.Fatalf("open registry: %q %v", got, err)
+	}
 	got, err := Resolve(context.Background(), srv.Client(), "http", host+"/o/img:v1")
 	if err != nil || got != host+"/o/img@"+digest {
 		t.Fatalf("%q %v", got, err)
@@ -169,7 +187,7 @@ func TestErrorPaths(t *testing.T) {
 		t.Fatalf("read error not reported before writing: %v", err)
 	}
 	_, err = MergeLine(dir+"/missing/dir/ak", "x")
-	wantErr(t, err, "open "+dir+"/missing/dir/ak.tmp")
+	wantErr(t, err, "no such file")
 	_, err = HostLine("ssh-ed25519 AAAA", 80)
 	wantErr(t, err, "outside 1024..65535")
 	_, err = HostLine("ssh-ed25519 AAAA", 70000)
@@ -185,7 +203,8 @@ func TestResolveErrors(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("ab", 32)
 	var mode atomic.Value
 	mode.Store("")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mode := mode.Load().(string)
 		switch {
 		case r.URL.Path == "/token" && mode == "token500":
@@ -198,8 +217,16 @@ func TestResolveErrors(t *testing.T) {
 			w.Write([]byte(`{"token":"t"}`))
 		case mode == "manifest404":
 			http.NotFound(w, r)
+		case mode == "nochallenge" && r.Header.Get("Authorization") == "":
+			w.WriteHeader(401)
+		case mode == "httprealm" && r.Header.Get("Authorization") == "":
+			w.Header().Set("Www-Authenticate", `Bearer realm="https://`+r.Host+`/token"`)
+			w.WriteHeader(401)
 		case mode == "baddigest":
 			w.Header().Set("Docker-Content-Digest", "sha256:zz")
+		case r.Header.Get("Authorization") == "":
+			w.Header().Set("Www-Authenticate", `Bearer realm="`+srv.URL+`/token",service="s"`)
+			w.WriteHeader(401)
 		default:
 			w.Header().Set("Docker-Content-Digest", digest)
 		}
@@ -211,6 +238,7 @@ func TestResolveErrors(t *testing.T) {
 	for m, sub := range map[string]string{
 		"token500": "token: HTTP 500", "tokenempty": "no token", "tokenjunk": "no token",
 		"manifest404": "manifest: HTTP 404", "baddigest": "bad digest header",
+		"nochallenge": "no Bearer challenge", "httprealm": "unusable realm",
 	} {
 		mode.Store(m)
 		_, err := Resolve(ctx, srv.Client(), "http", ref)
@@ -253,6 +281,336 @@ func TestResolveManifestTransport(t *testing.T) {
 	c := &http.Client{Transport: failHead{http.DefaultTransport}}
 	_, err := Resolve(context.Background(), c, "http", host+"/o/img:v1")
 	wantErr(t, err, "head refused")
+}
+
+func TestResolveSecondHeadFails(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Write([]byte(`{"token":"t"}`))
+			return
+		}
+		w.Header().Set("Www-Authenticate", `Bearer realm="`+srv.URL+`/token"`)
+		w.WriteHeader(401)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	_, err := Resolve(context.Background(), srv.Client(), "http", host+"/o/img:v1")
+	wantErr(t, err, "manifest: HTTP 401")
+}
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestResolveTransportFailures breaks, in turn, the token GET and the second
+// (authenticated) HEAD at the transport level.
+func TestResolveTransportFailures(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Write([]byte(`{"token":"t"}`))
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			w.Header().Set("Www-Authenticate", `Bearer realm="`+srv.URL+`/token"`)
+			w.WriteHeader(401)
+			return
+		}
+		w.Header().Set("Docker-Content-Digest", "sha256:"+strings.Repeat("ab", 32))
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	ref := host + "/o/img:v1"
+	c := &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/token" {
+			return nil, errors.New("token transport refused")
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	_, err := Resolve(context.Background(), c, "http", ref)
+	wantErr(t, err, "token transport refused")
+
+	c = &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "" {
+			return nil, errors.New("authenticated head refused")
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	_, err = Resolve(context.Background(), c, "http", ref)
+	wantErr(t, err, "authenticated head refused")
+}
+
+func TestMergeLineFailedRename(t *testing.T) {
+	dir := t.TempDir()
+	p := dir + "/ak"
+	old := rename
+	rename = func(string, string) error { return errors.New("rename refused") }
+	defer func() { rename = old }()
+	added, err := MergeLine(p, "x\n")
+	wantErr(t, err, "rename refused")
+	if added {
+		t.Error("reported added although the write failed")
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 0 {
+		t.Errorf("temp file left behind: %v", ents)
+	}
+}
+
+func TestParseBearerChallenge(t *testing.T) {
+	r, s, sc, ok := parseBearerChallenge(`Bearer realm="https://a.example/t",service="x y",scope="repository:o/i:pull,push"`)
+	if !ok || r != "https://a.example/t" || s != "x y" || sc != "repository:o/i:pull,push" {
+		t.Fatalf("%q %q %q %v", r, s, sc, ok)
+	}
+	for _, h := range []string{"", "Basic realm=\"x\"", `Basic a="b",realm="https://x/t"`, "Bearer service=\"x\"", "Bearer"} {
+		if _, _, _, ok := parseBearerChallenge(h); ok {
+			t.Errorf("accepted %q", h)
+		}
+	}
+	for _, realm := range []string{"http://x/t", "https:///t", "https://u:p@x/t", "::bad"} {
+		if _, err := tokenURL(realm, "", "s", "https"); err == nil {
+			t.Errorf("realm %q accepted", realm)
+		}
+	}
+}
+
+func TestMergeLineTempNameNotReused(t *testing.T) {
+	dir := t.TempDir()
+	p := dir + "/ak"
+	victim := dir + "/victim"
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// the old fixed name, planted as a symlink to another file
+	if err := os.Symlink(victim, p+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MergeLine(p, "x\n"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Fatalf("a symlink was followed: %q", b)
+	}
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".tmp") && e.Name() != "ak.tmp" {
+			t.Errorf("temp file left behind: %s", e.Name())
+		}
+	}
+	// a pre-existing laxer mode is not kept
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MergeLine(p, "y\n"); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(p); st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", st.Mode())
+	}
+}
+
+func TestLastKeyBlobParsesOptions(t *testing.T) {
+	for line, want := range map[string]string{
+		`ssh-ed25519 AAAA c`:                                        "AAAA",
+		`from="::1",restrict ssh-ed25519 AAAA`:                      "AAAA",
+		`command="echo ssh-ed25519 ZZZZ",restrict ssh-ed25519 AAAA`: "AAAA",
+		`command="a \" ssh-ed25519 ZZZZ" ssh-ed25519 AAAA`:          "AAAA",
+		`restrict ssh-rsa BBBB ssh-ed25519 ZZZZ`:                    "",
+		`ssh-rsa BBBB comment ssh-ed25519 ZZZZ`:                     "",
+		`command="x ssh-ed25519 ZZZZ"`:                              "",
+		`# ssh-ed25519 AAAA`:                                        "",
+		"\tssh-ed25519\t AAAA":                                      "AAAA",
+	} {
+		if got := lastKeyBlob(line); got != want {
+			t.Errorf("%q: got %q want %q", line, got, want)
+		}
+	}
+}
+
+func TestMergeNotFooledByQuotedOption(t *testing.T) {
+	p := t.TempDir() + "/ak"
+	// the quoted option text must not hide the real, unrestricted key AAAA
+	if err := os.WriteFile(p, []byte(`command="echo ssh-ed25519 ZZZZ" ssh-ed25519 AAAA`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := MergeLine(p, "from=\"::1\",restrict ssh-ed25519 AAAA\n")
+	wantErr(t, err, "different options")
+}
+
+// parseArgs extracts ProgramArguments from a rendered plist.
+func parseArgs(t *testing.T, s string) []string {
+	t.Helper()
+	d := xml.NewDecoder(strings.NewReader(s))
+	var args []string
+	inArr, afterKey := false, false
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			break
+		}
+		switch e := tok.(type) {
+		case xml.StartElement:
+			if e.Name.Local == "array" && afterKey {
+				inArr = true
+			}
+			if e.Name.Local == "string" && inArr {
+				var v string
+				if err := d.DecodeElement(&v, &e); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, v)
+			}
+		case xml.EndElement:
+			if e.Name.Local == "array" {
+				inArr = false
+			}
+		case xml.CharData:
+			if s := strings.TrimSpace(string(e)); s != "" {
+				afterKey = s == "ProgramArguments"
+			}
+		}
+	}
+	return args
+}
+
+func TestPlistIsolatedFromSSHConfig(t *testing.T) {
+	s, err := RenderPlist("net.x.tunnel", "/Users/g/.t/key", "/Users/g/.t/kh", "tun@host.example", "/Users/g/.t/log", 2222)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := parseArgs(t, s)
+	if len(args) == 0 {
+		t.Fatal("no ProgramArguments parsed")
+	}
+	j := strings.Join(args, "\x00")
+	for _, want := range []string{"-F\x00/dev/null", "GlobalKnownHostsFile=/dev/null", "UserKnownHostsFile=/Users/g/.t/kh"} {
+		if !strings.Contains(j, want) {
+			t.Errorf("missing %q in %q", want, args)
+		}
+	}
+	// The Taskfile reads the tunnel target as the LAST ProgramArguments entry
+	// (count - 1): ssh takes the destination last, so no index is hard-coded.
+	if args[len(args)-1] != "tun@host.example" || args[0] != "/usr/bin/ssh" {
+		t.Fatalf("target is not last: %q", args)
+	}
+	tf, err := os.ReadFile("../../Taskfile.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(tf), "ProgramArguments.2") {
+		t.Error("Taskfile hard-codes a ProgramArguments index")
+	}
+	if !strings.Contains(string(tf), "ProgramArguments.$((n-1))") {
+		t.Error("Taskfile no longer reads the last ProgramArguments entry")
+	}
+}
+
+func FuzzAuthLine(f *testing.F) {
+	f.Add("ssh-ed25519 AAAA c", "127.0.0.1")
+	f.Add("ssh-ed25519 AAAA\nssh-ed25519 BBBB", "::1")
+	f.Add("ssh-ed25519 AAAA", `1.2.3.4",command="x`)
+	f.Fuzz(func(t *testing.T, pub, from string) {
+		got, err := AuthLine(pub, []string{from})
+		if err != nil {
+			return
+		}
+		if strings.Count(got, "\n") != 1 || !strings.HasSuffix(got, "\n") || !strings.HasPrefix(got, `from="`+from+`",restrict ssh-ed25519 `) {
+			t.Fatalf("bad line %q", got)
+		}
+		if lastKeyBlob(got) == "" {
+			t.Fatalf("no key blob in %q", got)
+		}
+	})
+}
+
+func FuzzHostLine(f *testing.F) {
+	f.Add("ssh-ed25519 AAAA root@mac\n", 2222)
+	f.Add("ssh-ed25519 AAAA\nssh-ed25519 BBBB", 80)
+	f.Fuzz(func(t *testing.T, pub string, port int) {
+		got, err := HostLine(pub, port)
+		if err == nil && (strings.Count(got, "\n") != 1 || !strings.HasPrefix(got, "[127.0.0.1]:")) {
+			t.Fatalf("bad line %q", got)
+		}
+	})
+}
+
+func FuzzRenderPlist(f *testing.F) {
+	f.Add("net.x.t", "/k", "/h", "u@h.example", "/l", 2222)
+	f.Add("a", "/k&<", "/h", "u@h -o ProxyCommand=x", "/l", 80)
+	f.Fuzz(func(t *testing.T, label, key, kh, target, log string, port int) {
+		s, err := RenderPlist(label, key, kh, target, log, port)
+		if err != nil {
+			return
+		}
+		args := parseArgs(t, s)
+		if len(args) == 0 || args[len(args)-1] != target || args[0] != "/usr/bin/ssh" {
+			t.Fatalf("target not last or program changed: %q", args)
+		}
+		var n int
+		for _, a := range args {
+			if a == "-o" {
+				n++
+			}
+		}
+		if n != 8 {
+			t.Fatalf("option count changed (injection?): %q", args)
+		}
+	})
+}
+
+func FuzzAgentState(f *testing.F) {
+	f.Add("\tstate = running\n\targuments = {\n\t\tsecret@host\n\t}\n\truns = 3\n")
+	f.Add("")
+	f.Fuzz(func(t *testing.T, dump string) {
+		got := AgentState(dump)
+		if got != "no agent state found\n" {
+			for _, l := range strings.Split(strings.TrimSuffix(got, "\n"), "\n") {
+				if !strings.HasPrefix(l, "state = ") && !strings.HasPrefix(l, "runs = ") && !strings.HasPrefix(l, "pid = ") && !strings.HasPrefix(l, "last exit code = ") {
+					t.Fatalf("foreign line %q", l)
+				}
+			}
+		}
+	})
+}
+
+func FuzzParseBearerChallenge(f *testing.F) {
+	f.Add(`Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:o/i:pull"`)
+	f.Add(`Bearer realm="`)
+	f.Add("Basic x")
+	f.Fuzz(func(t *testing.T, h string) {
+		realm, _, _, ok := parseBearerChallenge(h)
+		if ok != (realm != "") {
+			t.Fatalf("ok=%v realm=%q", ok, realm)
+		}
+		if ok {
+			if u, err := tokenURL(realm, "s", "x", "https"); err == nil && !strings.HasPrefix(u, "https://") {
+				t.Fatalf("non-https token URL %q", u)
+			}
+		}
+	})
+}
+
+// FuzzResolveDigest drives the manifest digest check of Resolve with an
+// arbitrary Docker-Content-Digest header.
+func FuzzResolveDigest(f *testing.F) {
+	f.Add("sha256:" + strings.Repeat("ab", 32))
+	f.Add("sha256:zz")
+	f.Add("")
+	f.Fuzz(func(t *testing.T, d string) {
+		if strings.ContainsAny(d, "\r\n\x00") {
+			t.Skip()
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header()["Docker-Content-Digest"] = []string{d}
+		}))
+		defer srv.Close()
+		host := strings.TrimPrefix(srv.URL, "http://")
+		got, err := Resolve(context.Background(), srv.Client(), "http", host+"/o/i:v")
+		if err == nil && got != host+"/o/i@"+d {
+			t.Fatalf("pinned %q for header %q", got, d)
+		}
+	})
 }
 
 func TestCommandErrors(t *testing.T) {

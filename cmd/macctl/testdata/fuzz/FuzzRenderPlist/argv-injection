@@ -1,0 +1,7 @@
+go test fuzz v1
+string("net.x.t")
+string("/k")
+string("/h")
+string("u@h -o ProxyCommand=x")
+string("/l")
+int(2222)

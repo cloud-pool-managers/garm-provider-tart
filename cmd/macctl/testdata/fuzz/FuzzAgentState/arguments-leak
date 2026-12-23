@@ -1,0 +1,2 @@
+go test fuzz v1
+string("gui/501/x = {\n\tstate = running\n\targuments = {\n\t\tsecret@host\n\t}\n\truns = 3\n\tpid = 9\n\tlast exit code = 255\n}\n")
