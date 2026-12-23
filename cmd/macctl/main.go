@@ -10,13 +10,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"text/template"
@@ -47,6 +50,8 @@ const plistTmpl = `<?xml version="1.0" encoding="UTF-8"?>
 		<string>/usr/bin/ssh</string>
 		<string>-N</string>
 		<string>-T</string>
+		<string>-F</string>
+		<string>/dev/null</string>
 		<string>-i</string>
 		<string>{{.Key}}</string>
 		<string>-o</string>
@@ -55,6 +60,8 @@ const plistTmpl = `<?xml version="1.0" encoding="UTF-8"?>
 		<string>BatchMode=yes</string>
 		<string>-o</string>
 		<string>UserKnownHostsFile={{.KnownHosts}}</string>
+		<string>-o</string>
+		<string>GlobalKnownHostsFile=/dev/null</string>
 		<string>-o</string>
 		<string>StrictHostKeyChecking=yes</string>
 		<string>-o</string>
@@ -124,6 +131,9 @@ func AuthLine(pub string, from []string) (string, error) {
 	return `from="` + strings.Join(from, ",") + `",restrict ` + pub + "\n", nil
 }
 
+// rename is a seam so a test can force the final step of MergeLine to fail.
+var rename = os.Rename
+
 // MergeLine appends line to the file at path unless a line is already there
 // (exact match), creating the file with mode 0600; the write is atomic.
 func MergeLine(path, line string) (added bool, err error) {
@@ -132,14 +142,14 @@ func MergeLine(path, line string) (added bool, err error) {
 		return false, err
 	}
 	want := strings.TrimSuffix(line, "\n")
-	blob := lastKeyBlob(want)
+	blob := keyID(want)
 	for _, l := range strings.Split(string(cur), "\n") {
 		if l == want {
 			return false, nil
 		}
 		// The same key under other options (for instance no from=/restrict) would
 		// stay valid beside the restricted line: refuse instead of adding.
-		if blob != "" && lastKeyBlob(l) == blob {
+		if blob != "" && keyID(l) == blob {
 			return false, fmt.Errorf("%s already lists this key with different options; remove that line first", path)
 		}
 	}
@@ -148,23 +158,105 @@ func MergeLine(path, line string) (added bool, err error) {
 		out += "\n"
 	}
 	out += want + "\n"
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(out), 0o600); err != nil {
+	// A fresh, exclusively created (O_EXCL) 0600 file beside the target: a
+	// pre-planted ".tmp" name or symlink is never followed or reused.
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return false, err
 	}
-	return true, os.Rename(tmp, path)
+	tmp := f.Name()
+	_, werr := f.WriteString(out)
+	if werr == nil {
+		werr = f.Sync()
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = rename(tmp, path)
+	}
+	if werr != nil {
+		os.Remove(tmp)
+		return false, werr
+	}
+	return true, nil
 }
 
-// lastKeyBlob returns the base64 blob following "ssh-ed25519 " in an
-// authorized_keys line, or "" when the line holds no such key.
-func lastKeyBlob(l string) string {
-	f := strings.Fields(l)
-	for i := 0; i+1 < len(f); i++ {
-		if f[i] == "ssh-ed25519" {
-			return f[i+1]
+// advancePastOptions is a literal port of OpenSSH's
+// sshkey_advance_past_options (sshkey.c): it skips the options field of an
+// authorized_keys line and the blanks after it. A backslash only protects an
+// immediately following double quote (inside or outside quotes), a quote
+// toggles quoting, and only an unquoted space or tab ends the field. A line that
+// ends inside a quote has no rest, so no key follows.
+func advancePastOptions(s string) (rest string) {
+	quoted := false
+	i := 0
+	for ; i < len(s) && (quoted || (s[i] != ' ' && s[i] != '\t')); i++ {
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == '"' {
+			i++ // skip both
+		} else if s[i] == '"' {
+			quoted = !quoted
 		}
 	}
-	return ""
+	// an unterminated quote ran i to len(s): the rest is empty
+	return strings.TrimLeft(s[i:], " \t")
+}
+
+// nextToken returns the text up to the first space or tab, and the rest.
+func nextToken(s string) (tok, rest string) {
+	i := strings.IndexAny(s, " \t")
+	if i < 0 {
+		return s, ""
+	}
+	return s[:i], strings.TrimLeft(s[i:], " \t")
+}
+
+// isKeyType reports whether a token is a public key algorithm name.
+func isKeyType(t string) bool {
+	return strings.HasPrefix(t, "ssh-") || strings.HasPrefix(t, "ecdsa-") || strings.HasPrefix(t, "sk-")
+}
+
+// lastKeyBlob returns the base64 blob of the ssh-ed25519 key of an
+// authorized_keys line, or "" when the line holds none. The line is
+// [options] keytype blob [comment]; like sshd, a leading key type means no
+// options, otherwise the options are skipped as OpenSSH does, so text inside a
+// quoted option or the comment never counts as a key. A trailing CR is dropped
+// and whitespace other than space and tab inside the blob is ignored, as the
+// base64 decoder of OpenSSH does.
+func lastKeyBlob(l string) string {
+	s := strings.TrimLeft(strings.TrimSuffix(l, "\r"), " \t")
+	if s == "" || s[0] == '#' {
+		return ""
+	}
+	typ, rest := nextToken(s)
+	if !isKeyType(typ) {
+		typ, rest = nextToken(advancePastOptions(s))
+	}
+	if typ != "ssh-ed25519" {
+		return ""
+	}
+	blob, _ := nextToken(rest)
+	// byte-wise: a rune-wise map would rewrite invalid UTF-8 as U+FFFD
+	out := make([]byte, 0, len(blob))
+	for i := 0; i < len(blob); i++ {
+		if c := blob[i]; c != '\r' && c != '\n' && c != '\v' && c != '\f' {
+			out = append(out, c)
+		}
+	}
+	return string(out)
+}
+
+// keyID is the identity of the key of a line: the decoded blob bytes, so two
+// spellings of one key (padding, embedded blanks) compare equal.
+func keyID(l string) string {
+	b := lastKeyBlob(l) // "" decodes to ""
+	if d, err := base64.StdEncoding.DecodeString(b); err == nil {
+		return string(d)
+	}
+	if d, err := base64.RawStdEncoding.DecodeString(b); err == nil {
+		return string(d)
+	}
+	return b
 }
 
 // httpsOnly refuses a redirect to anything but https, so the digest header
@@ -237,9 +329,70 @@ log_dir = "/Users/%s/.garm-provider-tart/logs"
 `, port, user, image, user), nil
 }
 
+// parseBearerChallenge reads a `Bearer realm="...",service="...",scope="..."`
+// WWW-Authenticate value (RFC 6750 / Docker token authentication).
+func parseBearerChallenge(h string) (realm, service, scope string, ok bool) {
+	h = strings.TrimSpace(h)
+	// the auth scheme is case-insensitive (RFC 9110 11.1)
+	if len(h) < 7 || !strings.EqualFold(h[:7], "Bearer ") {
+		return "", "", "", false
+	}
+	rest := h[7:]
+	for _, p := range splitParams(rest) {
+		k, v, has := strings.Cut(p, "=")
+		if !has {
+			continue
+		}
+		v = strings.Trim(strings.TrimSpace(v), `"`)
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "realm":
+			realm = v
+		case "service":
+			service = v
+		case "scope":
+			scope = v
+		}
+	}
+	return realm, service, scope, realm != ""
+}
+
+// splitParams splits on commas outside double quotes.
+func splitParams(s string) []string {
+	var out []string
+	start, inQ := 0, false
+	for i, r := range s {
+		switch {
+		case r == '"':
+			inQ = !inQ
+		case r == ',' && !inQ:
+			out = append(out, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, s[start:])
+}
+
+// tokenURL builds the token request from a challenge. The realm must use the
+// scheme the registry was reached with (no downgrade) and carry no credentials;
+// the request is anonymous, so nothing secret goes to whatever host it names.
+func tokenURL(realm, service, scope, scheme string) (string, error) {
+	u, err := url.Parse(realm)
+	if err != nil || u.Scheme != scheme || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("token: unusable realm %q", realm)
+	}
+	q := u.Query()
+	if service != "" {
+		q.Set("service", service)
+	}
+	q.Set("scope", scope)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
 // Resolve returns repo@sha256:... for an image reference, asking the registry
-// (anonymous pull token, HEAD on the manifest). The base URL is a parameter so
-// tests can point it at a fake registry.
+// (HEAD on the manifest, with an anonymous pull token fetched from the realm
+// the registry names when it answers 401). The scheme is a parameter so tests
+// can point it at a fake registry.
 func Resolve(ctx context.Context, c *http.Client, scheme, ref string) (string, error) {
 	m := reRef.FindStringSubmatch(ref)
 	if m == nil || strings.Contains(ref, "@") {
@@ -249,7 +402,7 @@ func Resolve(ctx context.Context, c *http.Client, scheme, ref string) (string, e
 	if tag == "" {
 		tag = "latest"
 	}
-	get := func(method, u string, hdr map[string]string) (*http.Response, error) {
+	do := func(cl *http.Client, method, u string, hdr map[string]string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, method, u, nil)
 		if err != nil {
 			return nil, err
@@ -257,29 +410,73 @@ func Resolve(ctx context.Context, c *http.Client, scheme, ref string) (string, e
 		for k, v := range hdr {
 			req.Header.Set(k, v)
 		}
-		return c.Do(req)
+		return cl.Do(req)
 	}
-	tr, err := get("GET", scheme+"://"+host+"/token?scope=repository:"+repo+":pull", nil)
-	if err != nil {
-		return "", err
+	get := func(method, u string, hdr map[string]string) (*http.Response, error) {
+		return do(c, method, u, hdr)
 	}
-	defer tr.Body.Close()
-	var tok struct{ Token string }
-	if tr.StatusCode != 200 {
-		return "", fmt.Errorf("token: HTTP %d", tr.StatusCode)
-	}
-	if err := json.NewDecoder(io.LimitReader(tr.Body, 1<<16)).Decode(&tok); err != nil || tok.Token == "" {
-		return "", errors.New("token: no token in answer")
-	}
-	mr, err := get("HEAD", scheme+"://"+host+"/v2/"+repo+"/manifests/"+tag, map[string]string{
-		"Authorization": "Bearer " + tok.Token,
+	// The token endpoint is named by the registry's answer: a redirect from it
+	// is not followed (it surfaces as "token: HTTP 3xx") so the realm cannot
+	// bounce the request to a host the registry never named.
+	noRedirect := *c
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	manifest := scheme + "://" + host + "/v2/" + repo + "/manifests/" + tag
+	hdr := map[string]string{
 		"Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, " +
 			"application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json",
-	})
+	}
+	// Distribution token auth: ask first without credentials; a registry that
+	// wants a token says where (WWW-Authenticate: Bearer realm=..., service=...,
+	// scope=...), whatever the registry (ghcr.io, Docker Hub, Quay, ...).
+	mr, err := get("HEAD", manifest, hdr)
 	if err != nil {
 		return "", err
 	}
-	defer mr.Body.Close()
+	mr.Body.Close()
+	if mr.StatusCode == http.StatusUnauthorized {
+		var realm, service, scope string
+		ok := false
+		for _, h := range mr.Header.Values("Www-Authenticate") {
+			if realm, service, scope, ok = parseBearerChallenge(h); ok {
+				break
+			}
+		}
+		if !ok {
+			return "", errors.New("token: no Bearer challenge from the registry")
+		}
+		if scope == "" {
+			scope = "repository:" + repo + ":pull"
+		}
+		tu, err := tokenURL(realm, service, scope, scheme)
+		if err != nil {
+			return "", err
+		}
+		tr, err := do(&noRedirect, "GET", tu, nil)
+		if err != nil {
+			return "", err
+		}
+		defer tr.Body.Close()
+		var tok struct {
+			Token       string `json:"token"`
+			AccessToken string `json:"access_token"`
+		}
+		if tr.StatusCode != 200 {
+			return "", fmt.Errorf("token: HTTP %d", tr.StatusCode)
+		}
+		if err := json.NewDecoder(io.LimitReader(tr.Body, 1<<16)).Decode(&tok); err != nil || tok.Token+tok.AccessToken == "" {
+			return "", errors.New("token: no token in answer")
+		}
+		bearer := tok.Token
+		if bearer == "" {
+			bearer = tok.AccessToken
+		}
+		hdr["Authorization"] = "Bearer " + bearer
+		mr, err = get("HEAD", manifest, hdr)
+		if err != nil {
+			return "", err
+		}
+		defer mr.Body.Close()
+	}
 	if mr.StatusCode != 200 {
 		return "", fmt.Errorf("manifest: HTTP %d", mr.StatusCode)
 	}

@@ -268,11 +268,17 @@ renders, validates or merges is in `cmd/macctl` (tested). Site values live in
 `MAC_KNOWN_HOSTS`, `MAC_USER`, `MAC_ALLOW_FROM`; see the header of the Taskfile)
 and `garm.env` (`GARM_SSH`, `GARM_KNOWN_HOSTS`, `BUILD_DIR`), never in the repo.
 
+Every ssh the tasks run uses `-F /dev/null` and an empty global known_hosts, so
+a stray `~/.ssh/config` cannot change a host key check or an identity. The
+price: `MAC_HOST` and `GARM_SSH` must be literal `user@host` / host names that
+resolve without an ssh_config alias, reachable with the explicit key and pin
+the tasks pass (an alias that only exists in `~/.ssh/config` is not seen).
+
 | Step | Task |
 |------|------|
 | inspect, read only | `garm:mac:check`, `garm:mac:image:resolve` |
 | 0 once, by the runner account itself | `garm:mac:user:authorize-print` prints the line to add to its `authorized_keys` (an admin cannot write another account's home without sudo) |
-| 1 tunnel LaunchAgent to the runner account | `garm:mac:tunnel:move` |
+| 1 tunnel LaunchAgent to the runner account | `garm:mac:tunnel:move` (each account's UID is read on the Mac by that account's own shell; both accounts need a console session), then, once `garm:mac:tunnel:verify` passes, `garm:mac:tunnel:purge-admin-copy` deletes the admin account's copy of the tunnel key (it refuses unless the runner account holds its copy and its agent is loaded). The runner account keeps the same key, so a leaked key is only fully answered by rotating it |
 | 2 authorize the provider key (`from="127.0.0.1,::1",restrict`) | `garm:mac:provider-key:fetch`, `garm:mac:provider-key:authorize` |
 | 3 pin the Mac host key as `[127.0.0.1]:2222` | `garm:mac:hostkey:pin` |
 | 4 Homebrew and tart | `garm:mac:brew:upgrade` |
@@ -289,7 +295,12 @@ account, the one the provider connects as.
 ```sh
 go test -race ./...
 go test ./provider -run '^$' -fuzz '^FuzzRenderBootstrap$' -fuzztime 30s
+go test ./cmd/macctl -run '^$' -fuzz '^FuzzAuthLine$' -fuzztime 30s   # also FuzzHostLine, FuzzRenderPlist, FuzzAgentState, FuzzParseBearerChallenge, FuzzResolveDigest
 ```
+
+`macctl resolve` works with any registry that uses Docker token authentication
+(`WWW-Authenticate: Bearer realm=...`): ghcr.io, Quay, and others. It does not
+translate Docker Hub short names (`docker.io` is not the API host).
 
 Tests drive the provider through an exec seam (`host.Runner`) that fakes `ssh`
 and `tart`: every command, the 2-VM cap, a VM that never gets an IP,

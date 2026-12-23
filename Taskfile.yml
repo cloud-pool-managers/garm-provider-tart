@@ -45,17 +45,16 @@ vars:
   BREW: /opt/homebrew/bin/brew
   TUNNEL_LABEL: net.garm-ci.tunnel
   TUNNEL_PORT: "2222"
-  MAC_ADMIN_UID: "501"
-  MAC_USER_UID: "502"
   WORK: "{{.HOME}}/.config/garm-ci/work/mac"
   MACCTL: go run ./cmd/macctl
   # Only the pinned file is trusted; keys only; no agent; nothing interactive.
-  MAC_SSH_OPTS: -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile={{shellQuote (.MAC_KNOWN_HOSTS | default "")}} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes
+  # -F /dev/null: no user or system ssh_config can change any of this (ssh_config(5), -F).
+  MAC_SSH_OPTS: -F /dev/null -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile={{shellQuote (.MAC_KNOWN_HOSTS | default "")}} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes
   # The runner account uses the admin key by default (authorized once, restricted, by garm:mac:user:authorize-print).
   MAC_USER_KEY: "{{.MAC_USER_KEY | default .MAC_ADMIN_KEY}}"
   ADMIN_SSH: "{{.MAC_SSH_OPTS}} -i {{shellQuote (.MAC_ADMIN_KEY | default \"\")}}"
   USER_SSH: "{{.MAC_SSH_OPTS}} -i {{shellQuote (.MAC_USER_KEY | default \"\")}}"
-  GARM_SSH_OPTS: -o UserKnownHostsFile={{shellQuote (.GARM_KNOWN_HOSTS | default "")}} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPath=~/.ssh/cpm-garm-%C -o ControlPersist=60
+  GARM_SSH_OPTS: -F /dev/null -o UserKnownHostsFile={{shellQuote (.GARM_KNOWN_HOSTS | default "")}} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o ControlMaster=auto -o ControlPath=~/.ssh/cpm-garm-%C -o ControlPersist=60
 
 tasks:
   default:
@@ -74,6 +73,9 @@ tasks:
     requires:
       vars: [MAC_HOST, MAC_ADMIN, MAC_ADMIN_KEY, MAC_KNOWN_HOSTS, MAC_USER]
     ignore_error: true
+    # Each account asks launchd about its OWN domain, with its own uid read on the
+    # Mac by the remote shell ($(id -u)): nothing is assumed, nothing resolved
+    # before the first line prints (a missing account fails only its own line).
     cmds:
       - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} sw_vers -productVersion
       - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} id {{shellQuote (shellQuote .MAC_USER)}}
@@ -83,10 +85,10 @@ tasks:
       - echo "tunnel agent under the admin account (state, last exit code):"
       # The full dump names the tunnel target: it is saved, and only the lifecycle lines are shown.
       - install -d -m 0700 {{shellQuote .WORK}}
-      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} launchctl print gui/{{.MAC_ADMIN_UID}}/{{.TUNNEL_LABEL}} > {{shellQuote (print .WORK "/agent-admin.txt")}}
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{shellQuote (print "launchctl print gui/$(id -u)/" .TUNNEL_LABEL)}} > {{shellQuote (print .WORK "/agent-admin.txt")}}
       - "{{.MACCTL}} agentstate {{shellQuote (print .WORK \"/agent-admin.txt\")}}"
       - echo "tunnel agent under the runner account:"
-      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} launchctl print gui/{{.MAC_USER_UID}}/{{.TUNNEL_LABEL}} > {{shellQuote (print .WORK "/agent-user.txt")}}
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{shellQuote (print "launchctl print gui/$(id -u)/" .TUNNEL_LABEL)}} > {{shellQuote (print .WORK "/agent-user.txt")}}
       - "{{.MACCTL}} agentstate {{shellQuote (print .WORK \"/agent-user.txt\")}}"
       - echo "images of the runner account:"
       - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{.TART}} list
@@ -113,11 +115,21 @@ tasks:
     requires:
       vars: [MAC_HOST, MAC_ADMIN, MAC_ADMIN_KEY, MAC_KNOWN_HOSTS, MAC_USER]
     vars:
-      # The tunnel account@host is read from the agent being moved (argument 21 of
-      # its ProgramArguments), so it never has to be written down or echoed here.
+      # The tunnel account@host is read from the agent being moved: ssh takes the
+      # destination LAST, so it is the last ProgramArguments entry (count - 1), in
+      # any plist layout (TestPlistIsolatedFromSSHConfig renders the template and
+      # checks it). It never has to be written down or echoed here.
       TUNNEL_TARGET:
         # (on a re-run the plist was already moved to .garm-tunnel/*.disabled, so look there too)
-        sh: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{shellQuote (print "f=Library/LaunchAgents/" .TUNNEL_LABEL ".plist; [ -f $f ] || f=.garm-tunnel/" .TUNNEL_LABEL ".plist.disabled; plutil -extract ProgramArguments.21 raw -o - $f")}}
+        sh: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{shellQuote (print "f=Library/LaunchAgents/" .TUNNEL_LABEL ".plist; [ -f $f ] || f=.garm-tunnel/" .TUNNEL_LABEL ".plist.disabled; n=$(plutil -extract ProgramArguments raw -o - $f) && plutil -extract ProgramArguments.$((n-1)) raw -o - $f")}}
+    # Each account checks its OWN launchd domain, over its own ssh login, with the
+    # uid its remote shell reports ($(id -u)): launchd refuses a non-root caller
+    # asking about another user's domain, so the admin cannot probe the runner's.
+    preconditions:
+      - sh: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} 'launchctl print gui/$(id -u)' > /dev/null
+        msg: "the admin account has no console session on the Mac: log it in at the Mac's screen first"
+      - sh: ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} 'launchctl print gui/$(id -u)' > /dev/null
+        msg: "the runner account has no console session on the Mac: log it in at the Mac's screen first"
     cmds:
       - install -d -m 0700 {{shellQuote .WORK}} {{shellQuote (print .WORK "/tunnel")}}
       # the workstation copy of the tunnel private key never outlives the task
@@ -131,13 +143,29 @@ tasks:
         cmd: "{{.MACCTL}} plist --label {{shellQuote .TUNNEL_LABEL}} --key {{shellQuote (print \"/Users/\" .MAC_USER \"/.garm-tunnel/id_ed25519\")}} --known-hosts {{shellQuote (print \"/Users/\" .MAC_USER \"/.garm-tunnel/known_hosts\")}} --log {{shellQuote (print \"/Users/\" .MAC_USER \"/.garm-tunnel/tunnel.log\")}} --target {{shellQuote .TUNNEL_TARGET}} --port {{.TUNNEL_PORT}} > {{shellQuote (print .WORK \"/tunnel/\" .TUNNEL_LABEL \".plist\")}}"
       - scp {{.USER_SSH}} {{shellQuote (print .WORK "/tunnel/" .TUNNEL_LABEL ".plist")}} {{shellQuote (print .MAC_USER "@" .MAC_HOST ":Library/LaunchAgents/" .TUNNEL_LABEL ".plist")}}
       - echo "booting the old agent out of the admin account (already gone on a re-run)"
-      - cmd: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} launchctl bootout gui/{{.MAC_ADMIN_UID}}/{{.TUNNEL_LABEL}}
+      - cmd: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{shellQuote (print "launchctl bootout gui/$(id -u)/" .TUNNEL_LABEL)}}
         ignore_error: true
       - cmd: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} mv Library/LaunchAgents/{{.TUNNEL_LABEL}}.plist .garm-tunnel/{{.TUNNEL_LABEL}}.plist.disabled
         ignore_error: true
-      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} launchctl bootstrap gui/{{.MAC_USER_UID}} {{shellQuote (shellQuote (print "/Users/" .MAC_USER "/Library/LaunchAgents/" .TUNNEL_LABEL ".plist"))}}
-      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} launchctl print gui/{{.MAC_USER_UID}}/{{.TUNNEL_LABEL}} > {{shellQuote (print .WORK "/agent-user.txt")}}
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{shellQuote (print "launchctl bootstrap gui/$(id -u) " (shellQuote (print "/Users/" .MAC_USER "/Library/LaunchAgents/" .TUNNEL_LABEL ".plist")))}}
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{shellQuote (print "launchctl print gui/$(id -u)/" .TUNNEL_LABEL)}} > {{shellQuote (print .WORK "/agent-user.txt")}}
       - "{{.MACCTL}} agentstate {{shellQuote (print .WORK \"/agent-user.txt\")}}"
+      - echo "once garm:mac:tunnel:verify passes, run garm:mac:tunnel:purge-admin-copy (the admin account still holds a copy of the tunnel key)"
+
+  garm:mac:tunnel:purge-admin-copy:
+    desc: "After step 1 and tunnel:verify: delete the tunnel private key copy the admin account still holds in .garm-tunnel/ (the moved agent runs from the runner account's copy)"
+    requires:
+      vars: [MAC_HOST, MAC_ADMIN, MAC_ADMIN_KEY, MAC_KNOWN_HOSTS, MAC_USER]
+    prompt: "Delete the admin account's copy of the tunnel key? garm:mac:tunnel:move can no longer be re-run afterwards."
+    # Refuse unless the moved agent can really run without the admin copy: the
+    # runner account holds its key (mode 600) and its agent is loaded.
+    preconditions:
+      - sh: ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} 'test -s .garm-tunnel/id_ed25519'
+        msg: "the runner account holds no tunnel key copy: nothing to fall back on, keep the admin copy"
+      - sh: ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{shellQuote (print "launchctl print gui/$(id -u)/" .TUNNEL_LABEL)}} > /dev/null
+        msg: "the tunnel agent is not loaded in the runner account: run garm:mac:tunnel:move and garm:mac:tunnel:verify first"
+    cmds:
+      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} rm -f .garm-tunnel/id_ed25519
 
   # ---------------------------------------------------------------- step 2
   garm:mac:provider-key:fetch:
@@ -183,7 +211,7 @@ tasks:
     requires:
       vars: [GARM_SSH, GARM_KNOWN_HOSTS, MAC_USER]
     cmds:
-      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo -u garm ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/garm/tart/known_hosts -i /etc/garm/tart/id_ed25519 -p {{.TUNNEL_PORT}} {{shellQuote (shellQuote (print .MAC_USER "@127.0.0.1"))}} true
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo -u garm ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/garm/tart/known_hosts -o GlobalKnownHostsFile=/dev/null -i /etc/garm/tart/id_ed25519 -p {{.TUNNEL_PORT}} {{shellQuote (shellQuote (print .MAC_USER "@127.0.0.1"))}} true
 
   # ---------------------------------------------------------------- step 4
   garm:mac:brew:upgrade:
