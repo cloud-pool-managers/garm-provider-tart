@@ -27,6 +27,9 @@
 # garm-cli only for the tasks that name them.
 version: "3"
 
+# Task echoes every command it runs; several carry the GARM host, so nothing is echoed.
+silent: true
+
 dotenv:
   - "{{.HOME}}/.config/garm-ci/garm.env"
   - "{{.HOME}}/.config/garm-ci/mac.env"
@@ -113,7 +116,9 @@ tasks:
       TUNNEL_TARGET:
         sh: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} plutil -extract ProgramArguments.21 raw -o - Library/LaunchAgents/{{.TUNNEL_LABEL}}.plist
     cmds:
-      - install -d -m 0700 {{shellQuote (print .WORK "/tunnel")}}
+      - install -d -m 0700 {{shellQuote .WORK}} {{shellQuote (print .WORK "/tunnel")}}
+      # the workstation copy of the tunnel private key never outlives the task
+      - defer: rm -rf {{shellQuote (print .WORK "/tunnel")}}
       - scp {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST ":.garm-tunnel/id_ed25519")}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST ":.garm-tunnel/known_hosts")}} {{shellQuote (print .WORK "/tunnel/")}}
       - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} mkdir -p -m 0700 .garm-tunnel
       - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} mkdir -p Library/LaunchAgents
@@ -122,9 +127,11 @@ tasks:
       - silent: true
         cmd: "{{.MACCTL}} plist --label {{shellQuote .TUNNEL_LABEL}} --key {{shellQuote (print \"/Users/\" .MAC_USER \"/.garm-tunnel/id_ed25519\")}} --known-hosts {{shellQuote (print \"/Users/\" .MAC_USER \"/.garm-tunnel/known_hosts\")}} --log {{shellQuote (print \"/Users/\" .MAC_USER \"/.garm-tunnel/tunnel.log\")}} --target {{shellQuote .TUNNEL_TARGET}} --port {{.TUNNEL_PORT}} > {{shellQuote (print .WORK \"/tunnel/\" .TUNNEL_LABEL \".plist\")}}"
       - scp {{.USER_SSH}} {{shellQuote (print .WORK "/tunnel/" .TUNNEL_LABEL ".plist")}} {{shellQuote (print .MAC_USER "@" .MAC_HOST ":Library/LaunchAgents/" .TUNNEL_LABEL ".plist")}}
-      - echo "booting the old agent out of the admin account (ignore 'No such process' if it is gone)"
-      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} launchctl bootout gui/{{.MAC_ADMIN_UID}}/{{.TUNNEL_LABEL}}
-      - ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} mv Library/LaunchAgents/{{.TUNNEL_LABEL}}.plist .garm-tunnel/{{.TUNNEL_LABEL}}.plist.disabled
+      - echo "booting the old agent out of the admin account (already gone on a re-run)"
+      - cmd: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} launchctl bootout gui/{{.MAC_ADMIN_UID}}/{{.TUNNEL_LABEL}}
+        ignore_error: true
+      - cmd: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} mv Library/LaunchAgents/{{.TUNNEL_LABEL}}.plist .garm-tunnel/{{.TUNNEL_LABEL}}.plist.disabled
+        ignore_error: true
       - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} launchctl bootstrap gui/{{.MAC_USER_UID}} {{shellQuote (shellQuote (print "/Users/" .MAC_USER "/Library/LaunchAgents/" .TUNNEL_LABEL ".plist"))}}
       - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} launchctl print gui/{{.MAC_USER_UID}}/{{.TUNNEL_LABEL}} > {{shellQuote (print .WORK "/agent-user.txt")}}
       - "{{.MACCTL}} agentstate {{shellQuote (print .WORK \"/agent-user.txt\")}}"
@@ -146,8 +153,10 @@ tasks:
       - install -d -m 0700 {{shellQuote (print .WORK "/auth")}}
       - scp {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST ":.ssh/authorized_keys")}} {{shellQuote (print .WORK "/auth/authorized_keys")}}
       - "{{.MACCTL}} authline --pubkey {{shellQuote (print .WORK \"/provider.pub\")}} --from 127.0.0.1,::1 --merge {{shellQuote (print .WORK \"/auth/authorized_keys\")}}"
-      - scp {{.USER_SSH}} {{shellQuote (print .WORK "/auth/authorized_keys")}} {{shellQuote (print .MAC_USER "@" .MAC_HOST ":.ssh/authorized_keys")}}
-      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} chmod 600 .ssh/authorized_keys
+      # upload beside, then rename: an interrupted copy cannot truncate the live file
+      - scp {{.USER_SSH}} {{shellQuote (print .WORK "/auth/authorized_keys")}} {{shellQuote (print .MAC_USER "@" .MAC_HOST ":.ssh/authorized_keys.new")}}
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} chmod 600 .ssh/authorized_keys.new
+      - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} mv .ssh/authorized_keys.new .ssh/authorized_keys
 
   # ---------------------------------------------------------------- step 3
   garm:mac:hostkey:pin:
@@ -192,6 +201,9 @@ tasks:
       IMAGE_PINNED:
         sh: "{{.MACCTL}} resolve {{shellQuote .IMAGE}}"
     cmds:
+      # the digest is resolved ONCE, here; provider:install and pool:add read this file
+      - install -d -m 0700 {{shellQuote .WORK}}
+      - echo {{shellQuote .IMAGE_PINNED}} > {{shellQuote (print .WORK "/image.pinned")}}
       - echo "pulling {{.IMAGE_PINNED}}"
       - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{.TART}} pull {{shellQuote (shellQuote .IMAGE_PINNED)}}
       - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{.TART}} list
@@ -219,16 +231,16 @@ tasks:
       vars: [BUILD_DIR, GARM_SSH, GARM_KNOWN_HOSTS, MAC_USER]
     deps: [provider:build]
     vars:
+      # the digest recorded by garm:mac:image:pull (fails if the image was never pulled)
       IMAGE_PINNED:
-        sh: "{{.MACCTL}} resolve {{shellQuote .IMAGE}}"
+        sh: cat {{shellQuote (print .WORK "/image.pinned")}}
     cmds:
       - scp {{.GARM_SSH_OPTS}} {{shellQuote (print .BUILD_DIR "/garm-provider-tart-" .VERSION)}} {{shellQuote (print .GARM_SSH ":garm-provider-tart-" .VERSION)}}
       - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo install -o root -g root -m 0755 {{shellQuote (shellQuote (print "garm-provider-tart-" .VERSION))}} /opt/garm/providers.d/garm-provider-tart
       - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} rm -f {{shellQuote (shellQuote (print "garm-provider-tart-" .VERSION))}}
       - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo install -d -m 0750 -o garm /etc/garm/tart
-      - cmd: ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo -u garm ssh-keygen -t ed25519 -N '""' -C garm-provider-tart -f /etc/garm/tart/id_ed25519
-        # only when absent: ssh-keygen itself refuses to overwrite non-interactively
-        ignore_error: true
+      # only when absent; a real keygen failure now fails the task
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} {{shellQuote "sudo test -f /etc/garm/tart/id_ed25519 || sudo -u garm ssh-keygen -t ed25519 -N '' -C garm-provider-tart -f /etc/garm/tart/id_ed25519"}} </dev/null
       - "{{.MACCTL}} config --user {{shellQuote .MAC_USER}} --image {{shellQuote .IMAGE_PINNED}} --port {{.TUNNEL_PORT}} > {{shellQuote (print .WORK \"/provider.toml\")}}"
       - scp {{.GARM_SSH_OPTS}} {{shellQuote (print .WORK "/provider.toml")}} {{shellQuote (print .GARM_SSH ":garm-provider-tart.toml")}}
       - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} sudo install -o garm -m 0640 garm-provider-tart.toml /etc/garm/tart/provider.toml
@@ -256,6 +268,6 @@ tasks:
       vars: [GARM_SSH, GARM_KNOWN_HOSTS, ORG_ID]
     vars:
       IMAGE_PINNED:
-        sh: "{{.MACCTL}} resolve {{shellQuote .IMAGE}}"
+        sh: cat {{shellQuote (print .WORK "/image.pinned")}}
     cmds:
       - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} garm-cli pool add --org {{shellQuote (shellQuote .ORG_ID)}} --provider-name tart --image {{shellQuote (shellQuote .IMAGE_PINNED)}} --flavor default --os-type darwin --os-arch arm64 --tags macos,tart --min-idle-runners 0 --max-runners 2 --enabled

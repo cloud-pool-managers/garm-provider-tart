@@ -303,3 +303,34 @@ func TestCommandErrors(t *testing.T) {
 	_, err = run("agentstate", dir+"/none")
 	wantErr(t, err, "no such file")
 }
+
+func TestMergeRefusesSameKeyWithOtherOptions(t *testing.T) {
+	p := t.TempDir() + "/ak"
+	if err := os.WriteFile(p, []byte("ssh-ed25519 AAAA old comment\nother\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := MergeLine(p, "from=\"::1\",restrict ssh-ed25519 AAAA\n")
+	wantErr(t, err, "different options")
+	if b, _ := os.ReadFile(p); string(b) != "ssh-ed25519 AAAA old comment\nother\n" {
+		t.Fatalf("file changed: %q", b)
+	}
+	added, err := MergeLine(p, "from=\"::1\",restrict ssh-ed25519 BBBB\n")
+	if err != nil || !added {
+		t.Fatalf("other key refused: %v %v", added, err)
+	}
+	if lastKeyBlob("no key here") != "" || lastKeyBlob("ssh-ed25519") != "" {
+		t.Fatal("blob invented")
+	}
+}
+
+func TestHTTPSOnly(t *testing.T) {
+	mk := func(u string) *http.Request { r, _ := http.NewRequest("GET", u, nil); return r }
+	wantErr(t, httpsOnly(mk("http://x/"), nil), "refusing redirect")
+	if err := httpsOnly(mk("https://x/"), nil); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, httpsOnly(mk("https://x/"), make([]*http.Request, 5)), "too many")
+	if err := httpsOnly(mk("https://x/"), make([]*http.Request, 4)); err != nil {
+		t.Fatal(err)
+	}
+}

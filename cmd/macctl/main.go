@@ -132,9 +132,15 @@ func MergeLine(path, line string) (added bool, err error) {
 		return false, err
 	}
 	want := strings.TrimSuffix(line, "\n")
+	blob := lastKeyBlob(want)
 	for _, l := range strings.Split(string(cur), "\n") {
 		if l == want {
 			return false, nil
+		}
+		// The same key under other options (for instance no from=/restrict) would
+		// stay valid beside the restricted line: refuse instead of adding.
+		if blob != "" && lastKeyBlob(l) == blob {
+			return false, fmt.Errorf("%s already lists this key with different options; remove that line first", path)
 		}
 	}
 	out := string(cur)
@@ -147,6 +153,30 @@ func MergeLine(path, line string) (added bool, err error) {
 		return false, err
 	}
 	return true, os.Rename(tmp, path)
+}
+
+// lastKeyBlob returns the base64 blob following "ssh-ed25519 " in an
+// authorized_keys line, or "" when the line holds no such key.
+func lastKeyBlob(l string) string {
+	f := strings.Fields(l)
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] == "ssh-ed25519" {
+			return f[i+1]
+		}
+	}
+	return ""
+}
+
+// httpsOnly refuses a redirect to anything but https, so the digest header
+// never comes from a plaintext hop.
+func httpsOnly(req *http.Request, via []*http.Request) error {
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing redirect to %s", req.URL.Scheme)
+	}
+	if len(via) >= 5 {
+		return errors.New("too many redirects")
+	}
+	return nil
 }
 
 // HostLine turns a host public key file into a known_hosts entry for the
@@ -312,7 +342,7 @@ func RootCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, a []string) error {
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
-			s, err := Resolve(ctx, &http.Client{Timeout: 20 * time.Second}, "https", a[0])
+			s, err := Resolve(ctx, &http.Client{Timeout: 20 * time.Second, CheckRedirect: httpsOnly}, "https", a[0])
 			if err != nil {
 				return err
 			}
