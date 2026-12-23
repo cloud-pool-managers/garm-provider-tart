@@ -39,6 +39,8 @@ vars:
   REPO_URL: https://github.com/cloud-pool-managers/garm-provider-tart
   # Latest macOS with Xcode preinstalled (Cirrus Labs). Pinned by digest at pull time.
   IMAGE: ghcr.io/cirruslabs/macos-golden-gate-xcode:latest
+  # Dedicated runner group of the org (made by ghrunnergroup); GARM refuses an unknown name.
+  RUNNER_GROUP: garm-mac
   TART: /opt/homebrew/bin/tart
   BREW: /opt/homebrew/bin/brew
   TUNNEL_LABEL: net.garm-ci.tunnel
@@ -114,7 +116,8 @@ tasks:
       # The tunnel account@host is read from the agent being moved (argument 21 of
       # its ProgramArguments), so it never has to be written down or echoed here.
       TUNNEL_TARGET:
-        sh: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} plutil -extract ProgramArguments.21 raw -o - Library/LaunchAgents/{{.TUNNEL_LABEL}}.plist
+        # (on a re-run the plist was already moved to .garm-tunnel/*.disabled, so look there too)
+        sh: ssh {{.ADMIN_SSH}} {{shellQuote (print .MAC_ADMIN "@" .MAC_HOST)}} {{shellQuote (print "f=Library/LaunchAgents/" .TUNNEL_LABEL ".plist; [ -f $f ] || f=.garm-tunnel/" .TUNNEL_LABEL ".plist.disabled; plutil -extract ProgramArguments.21 raw -o - $f")}}
     cmds:
       - install -d -m 0700 {{shellQuote .WORK}} {{shellQuote (print .WORK "/tunnel")}}
       # the workstation copy of the tunnel private key never outlives the task
@@ -203,9 +206,10 @@ tasks:
     cmds:
       # the digest is resolved ONCE, here; provider:install and pool:add read this file
       - install -d -m 0700 {{shellQuote .WORK}}
-      - echo {{shellQuote .IMAGE_PINNED}} > {{shellQuote (print .WORK "/image.pinned")}}
       - echo "pulling {{.IMAGE_PINNED}}"
       - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{.TART}} pull {{shellQuote (shellQuote .IMAGE_PINNED)}}
+      # recorded only after a successful pull
+      - echo {{shellQuote .IMAGE_PINNED}} > {{shellQuote (print .WORK "/image.pinned")}}
       - ssh {{.USER_SSH}} {{shellQuote (print .MAC_USER "@" .MAC_HOST)}} {{.TART}} list
 
   # ---------------------------------------------------------------- step 6 (prepared)
@@ -270,4 +274,4 @@ tasks:
       IMAGE_PINNED:
         sh: cat {{shellQuote (print .WORK "/image.pinned")}}
     cmds:
-      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} garm-cli pool add --org {{shellQuote (shellQuote .ORG_ID)}} --provider-name tart --image {{shellQuote (shellQuote .IMAGE_PINNED)}} --flavor default --os-type darwin --os-arch arm64 --tags macos,tart --min-idle-runners 0 --max-runners 2 --enabled
+      - ssh {{.GARM_SSH_OPTS}} {{shellQuote .GARM_SSH}} garm-cli pool add --org {{shellQuote (shellQuote .ORG_ID)}} --provider-name tart --image {{shellQuote (shellQuote .IMAGE_PINNED)}} --runner-group {{shellQuote (shellQuote .RUNNER_GROUP)}} --flavor default --os-type darwin --os-arch arm64 --tags macos,tart --min-idle-runners 0 --max-runners 2 --enabled
