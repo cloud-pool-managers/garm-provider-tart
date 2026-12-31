@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/cloudbase/garm-provider-common v0.1.11
-	github.com/go-hamadryad/hamadryad v0.19.0
+	github.com/go-hamadryad/hamadryad v0.19.2
 )
 
 require (
